@@ -618,6 +618,8 @@ fn capture_thread(cfg: LiveCfg, sh: Arc<Shared>, slot: Arc<Slot<Job>>, free: mps
     let mut scaled = Vec::new();
     let mut spare: Vec<I420> = Vec::new();
     let mut failed_note = false;
+    // When the screen picture went away (None = we have it).
+    let mut lost_since: Option<Instant> = None;
     while !sh.stop.load(Ordering::Relaxed) {
         tick += interval;
         let now = Instant::now();
@@ -629,14 +631,14 @@ fn capture_thread(cfg: LiveCfg, sh: Arc<Shared>, slot: Arc<Slot<Job>>, free: mps
 
         if cap.is_none() && Instant::now() >= retry_at {
             match Capturer::new(cfg.monitor) {
-                Ok(c) => {
-                    cap = Some(c);
-                    if failed_note {
-                        set_status("Live");
-                        failed_note = false;
+                Ok(c) => cap = Some(c),
+                Err(CapErr::Lost(why)) => {
+                    retry_at = Instant::now() + Duration::from_millis(300);
+                    if lost_since.is_none() {
+                        tracing::warn!("screen capture lost ({why})");
+                        lost_since = Some(Instant::now());
                     }
                 }
-                Err(CapErr::Lost) => retry_at = Instant::now() + Duration::from_millis(300),
                 Err(CapErr::Failed(msg)) => {
                     set_status(format!("Screen capture: {msg}"));
                     failed_note = true;
@@ -645,13 +647,39 @@ fn capture_thread(cfg: LiveCfg, sh: Arc<Shared>, slot: Arc<Slot<Job>>, free: mps
             }
         }
         let changed = match cap.as_mut().map(|c| c.next(0)) {
-            Some(Ok(changed)) => changed,
-            Some(Err(_)) => {
-                cap = None; // screen went away for a moment; viewers keep the last picture
+            Some(Ok(changed)) => {
+                // Pictures are coming again.
+                if changed {
+                    if let Some(t) = lost_since.take() {
+                        tracing::info!("screen capture back after {:.1} s", t.elapsed().as_secs_f32());
+                    }
+                    if failed_note {
+                        set_status("Live");
+                        failed_note = false;
+                    }
+                }
+                changed
+            }
+            Some(Err(e)) => {
+                // Screen went away for a moment; viewers keep the last picture.
+                if lost_since.is_none() {
+                    tracing::warn!("screen capture lost ({e:?})");
+                    lost_since = Some(Instant::now());
+                }
+                cap = None;
                 false
             }
             None => false,
         };
+        // Gone for a while: say so (viewers see a frozen picture).
+        if !failed_note && lost_since.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+            tracing::warn!("screen capture unavailable for 2 s");
+            set_status(
+                "Windows isn't giving tinycord the screen (fullscreen game, lock screen or a Windows \
+                 prompt). Viewers see the last picture. Games: use Windowed Fullscreen or Borderless.",
+            );
+            failed_note = true;
+        }
         // A new picture, or an earlier copy that may be back from the GPU now.
         let want = changed || cap.as_ref().is_some_and(|c| c.has_pending());
         let Some(c) = cap.as_mut().filter(|_| want) else {

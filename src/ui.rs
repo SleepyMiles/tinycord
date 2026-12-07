@@ -93,6 +93,32 @@ thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
 }
 
+/// tinycord's own icon (resource 1 in the .exe), at the normal size.
+pub(crate) fn app_icon() -> HICON {
+    unsafe {
+        let h = LoadIconW(GetModuleHandleW(null()), 1 as *const u16);
+        if h.is_null() {
+            LoadIconW(null_mut(), IDI_APPLICATION)
+        } else {
+            h
+        }
+    }
+}
+
+/// Crisp title-bar and taskbar icons for a window (exact sizes, not scaled).
+pub(crate) unsafe fn set_icons(hwnd: HWND) {
+    let hinst = GetModuleHandleW(null());
+    for (kind, cx, cy) in [
+        (ICON_SMALL, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)),
+        (ICON_BIG, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)),
+    ] {
+        let h = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+        if !h.is_null() {
+            SendMessageW(hwnd, WM_SETICON, kind as usize, h as isize);
+        }
+    }
+}
+
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -183,7 +209,7 @@ pub fn run() {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: app_icon(),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
             lpszMenuName: null(),
@@ -228,7 +254,7 @@ pub fn run() {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: app_icon(),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
@@ -300,6 +326,7 @@ pub fn run() {
             with_ui(|u| u.keep_on_top = true);
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         }
+        set_icons(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, TIMER_REFRESH, 50, None);
         SetTimer(hwnd, TIMER_TOPMOST, 2000, None);

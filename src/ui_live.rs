@@ -59,7 +59,7 @@ pub unsafe fn register(hinst: HINSTANCE) {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinst,
-        hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+        hIcon: crate::ui::app_icon(),
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
         lpszMenuName: null(),
@@ -106,6 +106,7 @@ pub unsafe fn open() {
         null(),
     );
     if !h.is_null() {
+        crate::ui::set_icons(h);
         ShowWindow(h, SW_SHOW);
     }
 }

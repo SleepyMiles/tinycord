@@ -127,7 +127,7 @@ pub unsafe fn register(hinst: HINSTANCE) {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinst,
-        hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+        hIcon: crate::ui::app_icon(),
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
         lpszMenuName: null(),
@@ -162,6 +162,7 @@ pub unsafe fn open(target: Option<(u64, u64)>) {
         if h.is_null() {
             return;
         }
+        crate::ui::set_icons(h);
         ShowWindow(h, SW_SHOW);
     } else {
         ShowWindow(h, SW_RESTORE);
@@ -469,7 +470,17 @@ unsafe fn notify_pings() {
     if !TRAY.get() {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        nid.hIcon = LoadImageW(
+            GetModuleHandleW(null()),
+            1 as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        );
+        if nid.hIcon.is_null() {
+            nid.hIcon = crate::ui::app_icon();
+        }
         put(&mut nid.szTip, "tinycord");
         if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
             return;

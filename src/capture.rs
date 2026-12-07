@@ -19,7 +19,7 @@ pub struct Monitor {
 pub enum CapErr {
     /// The picture went away for a moment (resolution change, UAC prompt,
     /// lock screen, a game switching modes): make a new `Capturer`.
-    Lost,
+    Lost(String),
     Failed(String),
 }
 
@@ -139,8 +139,9 @@ mod imp {
                     } else if e.code() == DXGI_ERROR_UNSUPPORTED {
                         CapErr::Failed("This screen can't be captured (unsupported)".into())
                     } else {
-                        // E_ACCESSDENIED on the lock screen / UAC prompt: retry.
-                        CapErr::Lost
+                        // E_ACCESSDENIED on the lock screen / UAC prompt / some
+                        // fullscreen games: retry.
+                        CapErr::Lost(format!("start: {e}"))
                     }
                 })?;
                 Ok(Capturer {
@@ -165,7 +166,11 @@ mod imp {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut res: Option<IDXGIResource> = None;
                 if let Err(e) = self.dup.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
-                    return if e.code() == DXGI_ERROR_WAIT_TIMEOUT { Ok(false) } else { Err(CapErr::Lost) };
+                    return if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                        Ok(false)
+                    } else {
+                        Err(CapErr::Lost(format!("frame: {e}")))
+                    };
                 }
                 let mut changed = false;
                 if info.LastPresentTime != 0 {
