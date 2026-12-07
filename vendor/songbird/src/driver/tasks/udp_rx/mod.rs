@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 use tokio::{net::UdpSocket, select, time::Instant};
-use tracing::{error, instrument, trace, warn};
+use tracing::{debug, error, instrument, trace, warn};
 
 type RtpSequence = Wrapping<u16>;
 type RtpTimestamp = Wrapping<u32>;
@@ -231,6 +231,35 @@ impl UdpRx {
                     sink(&plain);
                 }
             }
+            return;
+        }
+
+        // tinycord patch: Discord's "_rtpsize" modes keep exactly 8 bytes of
+        // RTCP in the clear (header + sender SSRC). Upstream's path takes the
+        // clear part from discortp's parse, which doesn't match, so every
+        // voice RTCP packet failed to decrypt and spammed the log. Use the
+        // same 8-byte scheme as the stream connection above.
+        if packet.len() >= 8 && (200..=207).contains(&packet[1]) {
+            let mut start = crypto_mode.payload_prefix_len();
+            let mut tail = crypto_mode.payload_suffix_len();
+            if self.config.decode_mode.should_decrypt() {
+                match self.cipher.decrypt_raw(&packet, 8) {
+                    Some(plain) => {
+                        let plain_len = plain.len();
+                        packet[..plain_len].copy_from_slice(&plain);
+                        start = 8;
+                        tail = packet.len() - plain_len;
+                    },
+                    None => debug!("RTCP decryption failed"),
+                }
+            }
+            drop(interconnect.events.send(EventMessage::FireCoreEvent(
+                CoreContext::RtcpPacket(InternalRtcpPacket {
+                    packet: packet.freeze(),
+                    payload_offset: start,
+                    payload_end_pad: tail,
+                }),
+            )));
             return;
         }
 
