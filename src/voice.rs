@@ -155,7 +155,56 @@ struct RxInner {
     ssrc_user: Mutex<HashMap<u32, u64>>,
     last_heard: Mutex<HashMap<u64, Instant>>,
     shown: Mutex<HashSet<u64>>,
+    /// Ear protection per voice (by ssrc).
+    guards: Mutex<HashMap<u32, audio::EarGuard>>,
+    /// When we last logged a glitch per voice (so the log stays short).
+    glitch_logged: Mutex<HashMap<u32, Instant>>,
 }
+
+/// Your volume for each person, in percent (missing = 100). 0 = muted for you.
+static USER_VOL: Mutex<Option<HashMap<u64, u16>>> = Mutex::new(None);
+
+/// Highest per-person volume.
+pub const USER_VOL_MAX: u16 = 200;
+
+pub fn user_volume(uid: u64) -> u16 {
+    USER_VOL.lock().as_ref().and_then(|m| m.get(&uid).copied()).unwrap_or(100)
+}
+
+pub fn set_user_volume(uid: u64, pct: u16) {
+    let pct = pct.min(USER_VOL_MAX);
+    let mut g = USER_VOL.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if pct == 100 {
+        m.remove(&uid);
+    } else {
+        m.insert(uid, pct);
+    }
+}
+
+/// All volumes that aren't 100%, for saving: "uid:pct,uid:pct".
+pub fn user_volumes_text() -> String {
+    let g = USER_VOL.lock();
+    let mut v: Vec<(u64, u16)> = g.as_ref().map(|m| m.iter().map(|(a, b)| (*a, *b)).collect()).unwrap_or_default();
+    v.sort();
+    v.iter().map(|(u, p)| format!("{u}:{p}")).collect::<Vec<_>>().join(",")
+}
+
+pub fn load_user_volumes(text: &str) {
+    for part in text.split(',') {
+        if let Some((u, p)) = part.trim().split_once(':') {
+            if let (Ok(u), Ok(p)) = (u.parse::<u64>(), p.parse::<u16>()) {
+                set_user_volume(u, p);
+            }
+        }
+    }
+}
+
+/// Loudest a single voice may play (RMS, full scale = 1). Loud talkers sit
+/// around 0.1; this only catches shouting into a clipping mic and glitches.
+const VOICE_CAP: f32 = 0.2;
+/// RMS this high is basically full-scale noise: a garbled packet, not a voice.
+const VOICE_GLITCH: f32 = 0.45;
 
 #[async_trait]
 impl EventHandler for Rx {
@@ -193,29 +242,56 @@ impl EventHandler for Rx {
 
 impl Rx {
     fn on_tick(&self, tick: &songbird::events::context_data::VoiceTick) {
-        let mut mix = [0i32; 960];
+        let mut mix = [0f32; 960];
+        let mut one = [0f32; 960];
         let mut any = false;
         let now = Instant::now();
         {
             let map = self.0.ssrc_user.lock();
             let mut heard = self.0.last_heard.lock();
+            let mut guards = self.0.guards.lock();
+            if guards.len() > 64 {
+                guards.clear();
+            }
+            let vols = USER_VOL.lock().clone().unwrap_or_default();
             for (ssrc, data) in &tick.speaking {
                 let Some(pcm) = &data.decoded_voice else { continue };
                 if pcm.is_empty() {
                     continue;
                 }
-                any = true;
+                let uid = map.get(ssrc).copied();
                 let mut energy = 0f64;
-                for (m, s) in mix.iter_mut().zip(pcm.iter()) {
-                    *m += *s as i32;
+                for s in pcm.iter() {
                     energy += (*s as f64) * (*s as f64);
                 }
                 let rms = (energy / pcm.len() as f64).sqrt();
                 if rms > 150.0 {
-                    if let Some(uid) = map.get(ssrc) {
-                        heard.insert(*uid, now);
+                    if let Some(uid) = uid {
+                        heard.insert(uid, now);
                     }
                 }
+                let vol = uid.and_then(|u| vols.get(&u).copied()).unwrap_or(100);
+                if vol == 0 {
+                    continue;
+                }
+                let g = vol as f32 / 100.0 / 32768.0;
+                let n = pcm.len().min(960);
+                for (o, s) in one[..n].iter_mut().zip(pcm.iter()) {
+                    *o = *s as f32 * g;
+                }
+                let guard = guards.entry(*ssrc).or_insert_with(|| audio::EarGuard::new(VOICE_CAP, VOICE_GLITCH));
+                if guard.process(&mut one[..n], n as f32 / 48_000.0) {
+                    let mut logged = self.0.glitch_logged.lock();
+                    let due = logged.get(ssrc).is_none_or(|t| now.duration_since(*t) > Duration::from_secs(10));
+                    if due {
+                        logged.insert(*ssrc, now);
+                        tracing::warn!("ear guard: very loud noise from user {:?} turned down", uid);
+                    }
+                }
+                for (m, s) in mix.iter_mut().zip(one[..n].iter()) {
+                    *m += *s;
+                }
+                any = true;
             }
             heard.retain(|_, t| now.duration_since(*t) < Duration::from_secs(5));
 
@@ -232,7 +308,7 @@ impl Rx {
             }
         }
         if any {
-            let out: Vec<i16> = mix.iter().map(|s| (*s).clamp(-32768, 32767) as i16).collect();
+            let out: Vec<i16> = mix.iter().map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect();
             shared().push_out(&out);
         }
     }

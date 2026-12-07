@@ -85,7 +85,7 @@ pub unsafe fn open() {
     }
     let Some((main, _, dpi)) = main_info() else { return };
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let mut r = RECT { left: 0, top: 0, right: sc(dpi, 280), bottom: sc(dpi, 244) };
+    let mut r = RECT { left: 0, top: 0, right: sc(dpi, 280), bottom: sc(dpi, 300) };
     AdjustWindowRect(&mut r, style, 0);
     let mut mr: RECT = std::mem::zeroed();
     GetWindowRect(main, &mut mr);
@@ -129,7 +129,7 @@ unsafe fn build(hwnd: HWND) {
     let sound = child(hwnd, "BUTTON", "Share PC sound", ts | BS_AUTOCHECKBOX as u32, 10, 98, 200, 20, ID_SOUND, dpi, font);
     let note = child(hwnd, "STATIC", "", SS_LEFT as u32, 8, 122, 264, 48, ID_NOTE, dpi, font);
     let go = child(hwnd, "BUTTON", "Go Live", ts | BS_DEFPUSHBUTTON as u32, 8, 174, 264, 30, ID_GO, dpi, font);
-    let status = child(hwnd, "STATIC", "", SS_LEFT as u32, 8, 210, 264, 32, ID_STATUS, dpi, font);
+    let status = child(hwnd, "STATIC", "", SS_LEFT as u32, 8, 210, 264, 88, ID_STATUS, dpi, font);
     combo_add(quality, &["Standard", "High (sharper)", "Ultra (needs fast upload)", "Max (needs very fast upload)"]);
 
     let monitors = crate::capture::monitors();
@@ -274,13 +274,16 @@ pub unsafe fn update() {
     if with(|l| l.allowed).is_some_and(|a| a != allowed_now()) {
         fill_options();
     }
-    let (live, joined, ready) = {
+    let (live, joined, ready, watching) = {
         let s = state();
-        (s.live.clone(), s.joined.is_some(), s.voice_ready)
+        (s.live.clone(), s.joined.is_some(), s.voice_ready, s.viewer_names())
     };
     let text = match &live {
         Some(l) => {
-            let mut t = format!("LIVE - {} watching", l.viewers);
+            let mut t = match watching.len() {
+                0 => "LIVE - nobody watching yet".to_string(),
+                n => format!("LIVE - {n} watching: {}", watching.join(", ")),
+            };
             if l.w > 0 {
                 t += &format!("\n{}x{}  {} fps  {:.1} Mbit/s", l.w, l.h, l.fps, l.kbps as f64 / 1000.0);
             }

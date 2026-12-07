@@ -49,6 +49,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
+          ver=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
           gh release create latest target/release/tinycord.exe \
-            --title "tinycord build ${{ github.run_number }}" \
-            --notes "Built from ${{ github.sha }}. Download tinycord.exe below."
+            --title "tinycord $ver (build ${{ github.run_number }})" \
+            --notes "Version $ver. Built from ${{ github.sha }}. Download tinycord.exe below."

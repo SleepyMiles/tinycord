@@ -54,6 +54,7 @@ pub fn load_settings() {
                     s.chat_last = (g.parse().unwrap_or(0), c.parse().unwrap_or(0));
                 }
             }
+            "user_vol" => crate::voice::load_user_volumes(v),
             "speakers_only" => s.overlay_speakers_only = v.trim() == "1",
             "guild" => s.selected_guild = v.trim().parse().unwrap_or(0),
             "mic" => {
@@ -114,7 +115,7 @@ pub fn save_settings() {
         crate::voice::shared().vad_db.load(std::sync::atomic::Ordering::Relaxed),
     );
     let text = format!(
-        "mode={}\nptt_key={}\noverlay={}\nspeakers_only={}\nguild={}\nvad_db={}\nnoise_suppression={}\nauto_gain={}\n{}speakers={}\ninput_volume={}\nns_strength={}\nclarity={}\nstream_volume={}\nstream_pin={}\nlive_monitor={}\nlive_res={}\nlive_fps={}\nlive_sound={}\nlive_quality={}\non_top={}\nchat_last={}:{}\n",
+        "mode={}\nptt_key={}\noverlay={}\nspeakers_only={}\nguild={}\nvad_db={}\nnoise_suppression={}\nauto_gain={}\n{}speakers={}\ninput_volume={}\nns_strength={}\nclarity={}\nstream_volume={}\nstream_pin={}\nlive_monitor={}\nlive_res={}\nlive_fps={}\nlive_sound={}\nlive_quality={}\non_top={}\nchat_last={}:{}\nuser_vol={}\n",
         match s.mode {
             MicMode::Open => "open",
             MicMode::Voice => "voice",
@@ -142,6 +143,7 @@ pub fn save_settings() {
         s.keep_on_top as u8,
         s.chat_last.0,
         s.chat_last.1,
+        crate::voice::user_volumes_text(),
     );
     drop(s);
     let _ = std::fs::write(dir().join("settings.txt"), text);
@@ -247,6 +249,13 @@ mod tests {
             assert_eq!((s.mode, s.ptt_key), (MicMode::Ptt, 5));
             assert_eq!(s.live_cfg, cfg);
         }
+        crate::voice::set_user_volume(42, 30);
+        crate::voice::set_user_volume(7, 0);
+        save_settings();
+        crate::voice::set_user_volume(42, 100);
+        crate::voice::set_user_volume(7, 100);
+        load_settings();
+        assert_eq!((crate::voice::user_volume(42), crate::voice::user_volume(7)), (30, 0));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

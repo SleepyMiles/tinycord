@@ -11,6 +11,7 @@ mod rtp;
 mod store;
 mod stream;
 mod sysaudio;
+mod update;
 #[cfg(any(windows, wincheck))]
 mod ui;
 #[cfg(any(windows, wincheck))]
@@ -73,6 +74,11 @@ fn main() {
     tracing::info!("tinycord {} starting", env!("CARGO_PKG_VERSION"));
     store::load_settings();
     refresh_devices();
+    update::cleanup();
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        update::check(true);
+    });
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     state::set_cmd_sender(tx);

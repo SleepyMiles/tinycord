@@ -527,6 +527,55 @@ fn soft_limit(x: f32) -> f32 {
     }
 }
 
+/// Ear protection for sound we play: keeps the loudness (RMS) under a
+/// ceiling. Turns down at once when something is too loud (a 2 ms ramp, so
+/// no click), then comes back up over about a second. Sound that is nothing
+/// but near full-scale noise (a broken/garbled packet, a "ghost" burst) is
+/// pushed down much further.
+pub struct EarGuard {
+    gain: f32,
+    /// Highest RMS let through (0..1 full scale).
+    cap: f32,
+    /// RMS above this counts as a glitch, not a voice.
+    glitch: f32,
+}
+
+/// RMS a glitch is turned down to (quiet but still audible).
+const GLITCH_RMS: f32 = 0.03;
+
+impl EarGuard {
+    pub fn new(cap: f32, glitch: f32) -> Self {
+        Self { gain: 1.0, cap, glitch }
+    }
+
+    /// Process `buf` (`secs` long) in place. Returns true when it had to
+    /// turn this piece down because it was a glitch.
+    pub fn process(&mut self, buf: &mut [f32], secs: f32) -> bool {
+        if buf.is_empty() {
+            return false;
+        }
+        let rms = (buf.iter().map(|x| x * x).sum::<f32>() / buf.len() as f32).sqrt();
+        let glitch = rms > self.glitch;
+        let mut target = if rms > self.cap { self.cap / rms } else { 1.0 };
+        if glitch {
+            target = target.min(GLITCH_RMS / rms);
+        }
+        let start = self.gain;
+        // Back up at ~2.5 nepers/s: from 10% to full in about a second.
+        let end = if target < start { target } else { (start * (2.5 * secs).exp()).min(target).min(1.0) };
+        let n = buf.len();
+        let ramp = if end < start { n.min(2 * MS) } else { n };
+        if start < 0.9999 || end < 0.9999 {
+            for (i, x) in buf.iter_mut().enumerate() {
+                let g = if i < ramp { start + (end - start) * (i + 1) as f32 / ramp as f32 } else { end };
+                *x *= g;
+            }
+        }
+        self.gain = end;
+        glitch
+    }
+}
+
 /// Turns the 48 kHz voice queue into device audio without clicks: waits for
 /// a small cushion before starting, fades in, lets the sound die away if the
 /// queue runs dry, and plays 0.5% faster when audio piles up.
@@ -806,6 +855,10 @@ fn build_output(
     let mut stream_playout = Playout::new(cfg.sample_rate);
     stream_playout.stream = true;
     let mut extra: Vec<f32> = Vec::new();
+    // Last line of ear protection on everything we play (voice + stream).
+    // Normal voice and game sound stay well under this.
+    let mut guard = EarGuard::new(0.3, 0.6);
+    let rate = cfg.sample_rate as f32;
     let mut fill = move |out: &mut [f32]| {
         let deaf = deafened.load(Ordering::Relaxed);
         playout.fill(out, ch, &shared, deaf);
@@ -815,8 +868,12 @@ fn build_output(
             stream_playout.fill(&mut extra, ch, &shared, deaf);
             let vol = f32::from_bits(crate::video::STREAM_VOLUME.load(Ordering::Relaxed));
             for (o, e) in out.iter_mut().zip(extra.iter()) {
-                *o = (*o + *e * vol).clamp(-1.0, 1.0);
+                *o += *e * vol;
             }
+        }
+        guard.process(out, (out.len() / ch) as f32 / rate);
+        for o in out.iter_mut() {
+            *o = soft_limit(*o).clamp(-1.0, 1.0);
         }
     };
     let err = |e| eprintln!("speaker error: {e}");
@@ -945,6 +1002,40 @@ mod tests {
                 (x as f32 / u32::MAX as f32 * 2.0 - 1.0) * amp
             })
             .collect()
+    }
+
+    /// Normal voices pass untouched; a full-scale "ghost" burst is pushed
+    /// way down at once; afterwards the voice comes back within ~1 s.
+    #[test]
+    fn ear_guard_stops_loud_bursts() {
+        let mut g = EarGuard::new(0.2, 0.45);
+        let tone = |amp: f32| -> Vec<f32> {
+            (0..960).map(|n| ((n as f32) * 200.0 * 6.283 / 48_000.0).sin() * amp).collect()
+        };
+        // Normal loud talker (RMS ~0.1): untouched.
+        let mut v = tone(0.15);
+        let before = v.clone();
+        assert!(!g.process(&mut v, 0.02));
+        assert_eq!(v, before);
+        // Burst of full-scale noise: way down, flagged as a glitch.
+        let mut burst = noise(960, 1.0);
+        assert!(g.process(&mut burst, 0.02));
+        let after = rms(&burst[2 * MS..]);
+        println!("burst rms {:.3} -> {after:.3}", rms(&noise(960, 1.0)));
+        assert!(after < 0.05, "burst still loud: {after}");
+        // Shouting into a clipping mic (RMS ~0.35): capped at 0.2.
+        let mut g2 = EarGuard::new(0.2, 0.45);
+        let mut loud = tone(0.5);
+        assert!(!g2.process(&mut loud, 0.02));
+        assert!(rms(&loud[2 * MS..]) <= 0.201);
+        // Back to normal speech: full volume again within about a second.
+        let mut last = 0.0;
+        for _ in 0..60 {
+            let mut v = tone(0.15);
+            g.process(&mut v, 0.02);
+            last = rms(&v) / rms(&tone(0.15));
+        }
+        assert!(last > 0.99, "didn't recover: {last}");
     }
 
     /// Voice arrives in 20 ms chunks with up to 8 ms of timing jitter; the

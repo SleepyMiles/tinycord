@@ -41,6 +41,7 @@ const ID_NSLVL: i32 = 119;
 const ID_LIVE: i32 = 120;
 const ID_LOGOUT: i32 = 121;
 const ID_CHAT: i32 = 122;
+const ID_UPDATE: i32 = 123;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_TOPMOST: usize = 2;
@@ -75,7 +76,7 @@ struct Row {
 struct Ui {
     hwnd: HWND,
     overlay: HWND,
-    c: [HWND; 23],
+    c: [HWND; 24],
     font: HFONT,
     bold: HFONT,
     ofont: HFONT,
@@ -83,7 +84,9 @@ struct Ui {
     rows: Vec<Row>,
     guild_cache: Vec<(u64, String)>,
     status_cache: String,
-    overlay_lines: Vec<(String, bool, bool)>,
+    overlay_lines: Vec<OvLine>,
+    /// Set once we've started the updated exe.
+    restarting: bool,
     logged_in_shown: Option<bool>,
     keep_on_top: bool,
     dev_cache: (Vec<String>, Vec<String>),
@@ -271,7 +274,7 @@ pub fn run() {
             *u.borrow_mut() = Some(Ui {
                 hwnd: null_mut(),
                 overlay: null_mut(),
-                c: [null_mut(); 23],
+                c: [null_mut(); 24],
                 font: make_font(dpi, 9, FW_NORMAL as i32),
                 bold: make_font(dpi, 9, FW_BOLD as i32),
                 ofont: make_font(dpi, 11, FW_SEMIBOLD as i32),
@@ -280,6 +283,7 @@ pub fn run() {
                 guild_cache: Vec::new(),
                 status_cache: String::new(),
                 overlay_lines: Vec::new(),
+                restarting: false,
                 logged_in_shown: None,
                 keep_on_top: false,
                 dev_cache: (Vec::new(), Vec::new()),
@@ -399,7 +403,7 @@ unsafe fn create_controls(hwnd: HWND) {
     let cbo = |x, y, w, id| {
         child(hwnd, "COMBOBOX", "", ts | WS_VSCROLL | CBS_DROPDOWNLIST as u32, x, y, w, 300, id, dpi, font)
     };
-    let mut c = [null_mut(); 23];
+    let mut c = [null_mut(); 24];
     c[0] = child(hwnd, "STATIC", "Starting...", SS_LEFT as u32 | SS_ENDELLIPSIS as u32, 6, 6, 268, 18, ID_STATUS, dpi, font);
     c[1] = child(hwnd, "EDIT", "", ts | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32, 6, 28, 190, 24, ID_TOKEN, dpi, font);
     c[2] = b("Log in", BS_PUSHBUTTON, 202, 28, 72, 24, ID_LOGIN);
@@ -432,7 +436,8 @@ unsafe fn create_controls(hwnd: HWND) {
     c[14] = b("Clarity boost", BS_AUTOCHECKBOX, 8, 432, 128, 22, ID_NS);
     c[15] = b("Auto gain", BS_AUTOCHECKBOX, 144, 432, 128, 22, ID_AGC);
     c[13] = b("Keep on top", BS_AUTOCHECKBOX, 8, 456, 128, 22, ID_TOP);
-    c[22] = b("Chat", BS_PUSHBUTTON, 142, 454, 132, 24, ID_CHAT);
+    c[22] = b("Chat", BS_PUSHBUTTON, 142, 454, 64, 24, ID_CHAT);
+    c[23] = b("Update", BS_PUSHBUTTON, 210, 454, 64, 24, ID_UPDATE);
     c[16] = cbo(6, 480, 130, ID_MIC);
     c[17] = cbo(142, 480, 132, ID_SPKDEV);
     SendMessageW(c[16], CB_SETDROPPEDWIDTH, sc(dpi, 320) as usize, 0);
@@ -496,6 +501,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             on_command(id, code);
             0
         }
+        WM_CONTEXTMENU => {
+            if with_ui(|u| u.c[4]) == Some(wp as HWND) {
+                volume_menu(hwnd, lp);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_MEASUREITEM => {
             let mi = lp as *mut MEASUREITEMSTRUCT;
             let dpi = with_ui(|u| u.dpi).unwrap_or(96);
@@ -525,6 +537,67 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Volume steps in the right-click menu (percent).
+const VOL_STEPS: [u16; 8] = [200, 150, 100, 75, 50, 25, 10, 0];
+
+/// Right-click on someone in the list: pick how loud they are for you.
+unsafe fn volume_menu(hwnd: HWND, lp: LPARAM) {
+    let Some((lb, rows)) = with_ui(|u| (u.c[4], u.rows.clone())) else { return };
+    let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+    let idx = if lp == -1 {
+        // From the keyboard (menu key): use the selected row.
+        let i = SendMessageW(lb, LB_GETCURSEL, 0, 0);
+        let mut rc: RECT = std::mem::zeroed();
+        SendMessageW(lb, LB_GETITEMRECT, i.max(0) as usize, &mut rc as *mut RECT as isize);
+        pt = POINT { x: rc.left + 20, y: rc.bottom };
+        ClientToScreen(lb, &mut pt);
+        i
+    } else {
+        let mut cp = pt;
+        ScreenToClient(lb, &mut cp);
+        let r = SendMessageW(lb, LB_ITEMFROMPOINT, 0, ((cp.y as u16 as isize) << 16) | cp.x as u16 as isize);
+        if (r >> 16) & 0xFFFF != 0 {
+            return; // not on a row
+        }
+        let i = r & 0xFFFF;
+        SendMessageW(lb, LB_SETCURSEL, i as usize, 0);
+        i
+    };
+    let Some(row) = rows.get(idx.max(0) as usize).filter(|_| idx >= 0).cloned() else { return };
+    let (me, guild) = { let s = state(); (s.me, s.selected_guild) };
+    if row.kind != RowKind::Member || row.id == me {
+        return;
+    }
+    let name = state().name_of(guild, row.id);
+    let cur = crate::voice::user_volume(row.id);
+    let menu = CreatePopupMenu();
+    let title = wide(&format!("Volume for {name}"));
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, title.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    for v in VOL_STEPS {
+        let label = if v == 0 { "Silence (only for you)".to_string() } else { format!("{v}%") };
+        let w = wide(&label);
+        if v == 0 {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
+        let flags = MF_STRING | if v == cur { MF_CHECKED } else { 0 };
+        AppendMenuW(menu, flags, 1000 + v as usize, w.as_ptr());
+    }
+    if !VOL_STEPS.contains(&cur) {
+        let w = wide(&format!("{cur}% (now)"));
+        AppendMenuW(menu, MF_STRING | MF_CHECKED | MF_GRAYED, 0, w.as_ptr());
+    }
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+    DestroyMenu(menu);
+    if pick >= 1000 {
+        let v = (pick - 1000) as u16;
+        crate::voice::set_user_volume(row.id, v);
+        store::save_settings();
+        state::set_status(if v == 0 { format!("{name} silenced (only for you)") } else { format!("{name}: {v}%") });
+        state::changed();
     }
 }
 
@@ -634,6 +707,28 @@ unsafe fn on_command(id: i32, code: u32) {
             state::send(Cmd::RestartAudio);
         }
         (ID_CHAT, BN_CLICKED) => crate::ui_chat::open(None),
+        (ID_UPDATE, BN_CLICKED) => {
+            use crate::update::{self, Update};
+            match update::status() {
+                Update::Available { version, .. } => {
+                    let Some(h) = with_ui(|u| u.hwnd) else { return };
+                    let text = wide(&format!(
+                        "Install tinycord {version} now?\n\ntinycord will restart. If you're in a voice channel, join it again after."
+                    ));
+                    let title = wide("tinycord update");
+                    if MessageBoxW(h, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
+                        state::set_status(format!("Downloading tinycord {version}..."));
+                        update::install();
+                    }
+                }
+                Update::Ready(exe) => restart_into(&exe),
+                Update::Checking | Update::Downloading(_) => {}
+                _ => {
+                    state::set_status("Checking for updates...");
+                    update::check(false);
+                }
+            }
+        }
         (ID_LOGOUT, BN_CLICKED) => {
             let Some(h) = with_ui(|u| u.hwnd) else { return };
             let text = wide("Log out of this Discord account?\n\nYou'll need to paste a token to log in again.");
@@ -772,10 +867,25 @@ fn build_rows() -> Vec<Row> {
         });
         for (uid, name, vs) in s.members_of(g, ch.id) {
             let mut text = name;
+            let me = uid == s.me;
             if vs.deaf {
                 text.push_str("  (deaf)");
             } else if vs.mute {
                 text.push_str("  (muted)");
+            }
+            if me {
+                if let Some(l) = &s.live {
+                    text.push_str(&format!("  ({} watching)", l.viewers.len()));
+                }
+            } else {
+                match crate::voice::user_volume(uid) {
+                    0 => text.push_str("  (silenced)"),
+                    100 => {}
+                    v => text.push_str(&format!("  ({v}%)")),
+                }
+                if s.live.as_ref().is_some_and(|l| l.viewers.contains(&uid)) {
+                    text.push_str("  (watching you)");
+                }
             }
             rows.push(Row {
                 kind: RowKind::Member,
@@ -785,7 +895,7 @@ fn build_rows() -> Vec<Row> {
                 talking: s.is_speaking(uid),
                 dim: vs.mute || vs.deaf,
                 here,
-                live: vs.streaming,
+                live: vs.streaming || (me && s.live.is_some()),
             });
         }
     }
@@ -886,6 +996,7 @@ unsafe fn refresh() {
     let pings = state().pings.len();
     set_text(c[22], &if pings > 0 { format!("Chat ({pings} @)") } else { "Chat".to_string() });
     set_text(c[9], &key_txt);
+    update_button(&c);
     EnableWindow(c[9], (mode == MicMode::Ptt || key_txt.starts_with("Press")) as i32);
 
     update_devices(&c);
@@ -897,7 +1008,35 @@ unsafe fn refresh() {
     crate::ui_chat::update();
 }
 
-unsafe fn update_devices(c: &[HWND; 23]) {
+/// Update button text; restarts into the new exe once it's downloaded.
+unsafe fn update_button(c: &[HWND; 24]) {
+    use crate::update::Update;
+    let st = crate::update::status();
+    let label = match &st {
+        Update::Checking => "Checking".to_string(),
+        Update::Available { .. } => "Update!".to_string(),
+        Update::Downloading(p) => format!("{p}%"),
+        Update::Ready(_) => "Restart".to_string(),
+        _ => "Update".to_string(),
+    };
+    set_text(c[23], &label);
+    if let Update::Ready(exe) = st {
+        if !with_ui(|u| u.restarting).unwrap_or(true) {
+            restart_into(&exe);
+        }
+    }
+}
+
+unsafe fn restart_into(exe: &std::path::Path) {
+    with_ui(|u| u.restarting = true);
+    if crate::update::restart(exe) {
+        if let Some(h) = with_ui(|u| u.hwnd) {
+            DestroyWindow(h);
+        }
+    }
+}
+
+unsafe fn update_devices(c: &[HWND; 24]) {
     let (ins, outs, mic, spk) = {
         let s = state();
         (s.input_devices.clone(), s.output_devices.clone(), s.mic_device.clone(), s.spk_device.clone())
@@ -1633,18 +1772,39 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
-/// Lines for the overlay: (name, talking, dim).
-fn overlay_lines() -> Vec<(String, bool, bool)> {
+/// One overlay line. `live` = the red "you're live" line at the top.
+#[derive(Clone, PartialEq)]
+struct OvLine {
+    text: String,
+    talking: bool,
+    dim: bool,
+    live: bool,
+}
+
+/// Lines for the overlay.
+fn overlay_lines() -> Vec<OvLine> {
     let s = state();
     if s.overlay == 0 {
         return Vec::new();
     }
-    let Some((g, c)) = s.joined else { return Vec::new() };
-    s.members_of(g, c)
-        .into_iter()
-        .map(|(uid, name, vs)| (name, s.is_speaking(uid), vs.mute || vs.deaf))
-        .filter(|(_, talking, _)| *talking || !s.overlay_speakers_only)
-        .collect()
+    let mut v = Vec::new();
+    if s.live.is_some() {
+        let names = s.viewer_names();
+        let text = match names.len() {
+            0 => "LIVE".to_string(),
+            n if n <= 3 => format!("LIVE  {}", names.join(", ")),
+            n => format!("LIVE  {}, {} +{}", names[0], names[1], n - 2),
+        };
+        v.push(OvLine { text, talking: false, dim: false, live: true });
+    }
+    let Some((g, c)) = s.joined else { return v };
+    v.extend(
+        s.members_of(g, c)
+            .into_iter()
+            .map(|(uid, name, vs)| OvLine { text: name, talking: s.is_speaking(uid), dim: vs.mute || vs.deaf, live: false })
+            .filter(|l| l.talking || !s.overlay_speakers_only),
+    );
+    v
 }
 
 unsafe fn update_overlay() {
@@ -1664,8 +1824,8 @@ unsafe fn update_overlay() {
     let hdc = GetDC(ov);
     let prev = SelectObject(hdc, ofont as _);
     let mut w = 0;
-    for (name, _, _) in &lines {
-        let t: Vec<u16> = name.encode_utf16().collect();
+    for l in &lines {
+        let t: Vec<u16> = l.text.encode_utf16().collect();
         let mut sz = SIZE { cx: 0, cy: 0 };
         GetTextExtentPoint32W(hdc, t.as_ptr(), t.len() as i32, &mut sz);
         w = w.max(sz.cx);
@@ -1710,11 +1870,17 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 SetBkMode(mem, TRANSPARENT as i32);
                 let line_h = sc(dpi, 22);
                 let d = sc(dpi, 9);
-                for (i, (name, talking, dim)) in lines.iter().enumerate() {
+                for (i, l) in lines.iter().enumerate() {
                     let top = sc(dpi, 4) + line_h * i as i32;
                     let x = sc(dpi, 8);
                     let y = top + (line_h - d) / 2;
-                    let dot = CreateSolidBrush(if *talking { rgb(60, 235, 110) } else { rgb(90, 90, 96) });
+                    let dot = CreateSolidBrush(if l.live {
+                        rgb(237, 66, 69)
+                    } else if l.talking {
+                        rgb(60, 235, 110)
+                    } else {
+                        rgb(90, 90, 96)
+                    });
                     let ob = SelectObject(mem, dot as _);
                     let op = SelectObject(mem, GetStockObject(NULL_PEN));
                     Ellipse(mem, x, y, x + d + 1, y + d + 1);
@@ -1723,16 +1889,18 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     DeleteObject(dot as _);
                     SetTextColor(
                         mem,
-                        if *talking {
+                        if l.live {
+                            rgb(255, 120, 120)
+                        } else if l.talking {
                             rgb(110, 255, 150)
-                        } else if *dim {
+                        } else if l.dim {
                             rgb(130, 130, 136)
                         } else {
                             rgb(215, 215, 220)
                         },
                     );
                     let mut r = RECT { left: x + d + sc(dpi, 8), top, right: rc.right - sc(dpi, 4), bottom: top + line_h };
-                    let t = wide(name);
+                    let t = wide(&l.text);
                     DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
             }

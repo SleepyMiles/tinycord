@@ -229,10 +229,20 @@ pub async fn on_event(t: &str, d: &Value, session_id: Option<String>) {
             }
         }
         "STREAM_UPDATE" => {
-            let n = d["viewer_ids"].as_array().map(|a| a.len()).unwrap_or(0);
-            if let Some(l) = state().live.as_mut() {
-                l.viewers = n;
+            let ids: Vec<u64> = d["viewer_ids"]
+                .as_array()
+                .map(|a| a.iter().map(id).filter(|x| *x != 0).collect())
+                .unwrap_or_default();
+            let mut st = state();
+            let me = st.me;
+            if let Some(l) = st.live.as_mut() {
+                let ids: Vec<u64> = ids.into_iter().filter(|x| *x != me).collect();
+                if ids != l.viewers {
+                    tracing::info!("stream viewers: {}", ids.len());
+                }
+                l.viewers = ids;
             }
+            drop(st);
             state::changed();
             return;
         }

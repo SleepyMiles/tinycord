@@ -127,7 +127,8 @@ pub struct Live {
     pub guild: u64,
     pub channel: u64,
     pub status: String,
-    pub viewers: usize,
+    /// Who is watching (user ids, not us).
+    pub viewers: Vec<u64>,
     /// What's actually going out: picture size, frames/s, kbit/s.
     pub w: u32,
     pub h: u32,
@@ -197,6 +198,14 @@ pub struct State {
 }
 
 impl State {
+    /// Names of the people watching our stream ("" when not live / nobody).
+    pub fn viewer_names(&self) -> Vec<String> {
+        let Some(l) = &self.live else { return Vec::new() };
+        let mut v: Vec<String> = l.viewers.iter().map(|u| self.name_of(l.guild, *u)).collect();
+        v.sort_by_key(|n| n.to_lowercase());
+        v
+    }
+
     pub fn name_of(&self, guild: u64, user: u64) -> String {
         if let Some(n) = self.nicks.get(&(guild, user)) {
             return n.clone();
