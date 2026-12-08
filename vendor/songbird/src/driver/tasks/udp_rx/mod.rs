@@ -335,11 +335,18 @@ impl UdpRx {
                     // - 1 byte protocol supplemental data size
                     // - 2 byte magic marker
                     if decrypted
-                        && self.dave_protocol_version.load(Ordering::Relaxed) != 0
                         && body_length >= 11
                         && body[body_length - DAVE_MAGIC_MARKER.len()..body_length]
                             == DAVE_MAGIC_MARKER
                     {
+                        // tinycord patch: an end-to-end encrypted frame while we
+                        // think DAVE is off (e.g. mid-transition). Drop it, and Opus
+                        // conceals the gap; upstream decoded the ciphertext as Opus,
+                        // which is a burst of loud noise.
+                        if self.dave_protocol_version.load(Ordering::Relaxed) == 0 {
+                            return;
+                        }
+
                         // Silently drop encrypted packets if it's not possible to decrypt them for
                         // one reason or another; otherwise there'd be error logs for trying to decode
                         // Opus
@@ -403,6 +410,7 @@ impl UdpRx {
                 let store_pkt = StoredPacket {
                     packet: packet.freeze(),
                     decrypted,
+                    payload_end_pad: rtp_body_tail,
                 };
                 let packet = store_pkt.packet.clone();
                 entry.store_packet(store_pkt, &self.config);

@@ -159,6 +159,9 @@ struct RxInner {
     guards: Mutex<HashMap<u32, audio::EarGuard>>,
     /// When we last logged a glitch per voice (so the log stays short).
     glitch_logged: Mutex<HashMap<u32, Instant>>,
+    /// Volume last applied per voice (by ssrc), so a change glides over one
+    /// 20 ms frame instead of stepping (a step is a click).
+    gains: Mutex<HashMap<u32, f32>>,
 }
 
 /// Your volume for each person, in percent (missing = 100). 0 = muted for you.
@@ -250,8 +253,10 @@ impl Rx {
             let map = self.0.ssrc_user.lock();
             let mut heard = self.0.last_heard.lock();
             let mut guards = self.0.guards.lock();
+            let mut gains = self.0.gains.lock();
             if guards.len() > 64 {
                 guards.clear();
+                gains.clear();
             }
             let vols = USER_VOL.lock().clone().unwrap_or_default();
             for (ssrc, data) in &tick.speaking {
@@ -271,13 +276,16 @@ impl Rx {
                     }
                 }
                 let vol = uid.and_then(|u| vols.get(&u).copied()).unwrap_or(100);
-                if vol == 0 {
+                let target = vol as f32 / 100.0;
+                let from = *gains.get(ssrc).unwrap_or(&target);
+                gains.insert(*ssrc, target);
+                if target == 0.0 && from == 0.0 {
                     continue;
                 }
-                let g = vol as f32 / 100.0 / 32768.0;
                 let n = pcm.len().min(960);
-                for (o, s) in one[..n].iter_mut().zip(pcm.iter()) {
-                    *o = *s as f32 * g;
+                for (i, (o, s)) in one[..n].iter_mut().zip(pcm.iter()).enumerate() {
+                    let g = from + (target - from) * (i + 1) as f32 / n as f32;
+                    *o = *s as f32 * g / 32768.0;
                 }
                 let guard = guards.entry(*ssrc).or_insert_with(|| audio::EarGuard::new(VOICE_CAP, VOICE_GLITCH));
                 if guard.process(&mut one[..n], n as f32 / 48_000.0) {

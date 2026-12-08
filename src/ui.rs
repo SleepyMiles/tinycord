@@ -71,7 +71,7 @@ struct Row {
     dim: bool,
     here: bool,
     live: bool,
-    /// Watching our stream: soft cyan eye after the name.
+    /// Watching our stream: small soft cyan triangle after the name.
     viewer: bool,
 }
 
@@ -82,6 +82,8 @@ struct Ui {
     font: HFONT,
     bold: HFONT,
     ofont: HFONT,
+    /// Small bold font for the "LIVE" tag.
+    tagfont: HFONT,
     dpi: i32,
     rows: Vec<Row>,
     guild_cache: Vec<(u64, String)>,
@@ -252,6 +254,21 @@ pub fn run() {
         };
         RegisterClassW(&wc3);
 
+        let uvol_cls = wide("tinycord_uvol");
+        let wc_uvol = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(uvol_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_HAND),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: uvol_cls.as_ptr(),
+        };
+        RegisterClassW(&wc_uvol);
+
         let view_cls = wide("tinycord_view");
         let wc4 = WNDCLASSW {
             style: CS_DBLCLKS,
@@ -280,6 +297,7 @@ pub fn run() {
                 font: make_font(dpi, 9, FW_NORMAL as i32),
                 bold: make_font(dpi, 9, FW_BOLD as i32),
                 ofont: make_font(dpi, 11, FW_SEMIBOLD as i32),
+                tagfont: make_font(dpi, 7, FW_BOLD as i32),
                 dpi,
                 rows: Vec::new(),
                 guild_cache: Vec::new(),
@@ -542,10 +560,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
-/// Volume steps in the right-click menu (percent).
-const VOL_STEPS: [u16; 8] = [200, 150, 100, 75, 50, 25, 10, 0];
-
-/// Right-click on someone in the list: pick how loud they are for you.
+/// Right-click on someone in the list: a small slider for how loud they are
+/// for you.
 unsafe fn volume_menu(hwnd: HWND, lp: LPARAM) {
     let Some((lb, rows)) = with_ui(|u| (u.c[4], u.rows.clone())) else { return };
     let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
@@ -574,32 +590,191 @@ unsafe fn volume_menu(hwnd: HWND, lp: LPARAM) {
         return;
     }
     let name = state().name_of(guild, row.id);
-    let cur = crate::voice::user_volume(row.id);
-    let menu = CreatePopupMenu();
-    let title = wide(&format!("Volume for {name}"));
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, title.as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    for v in VOL_STEPS {
-        let label = if v == 0 { "Silence (only for you)".to_string() } else { format!("{v}%") };
-        let w = wide(&label);
-        if v == 0 {
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    open_user_volume(hwnd, row.id, name, pt);
+}
+
+// ---------------------------------------------------------------------------
+// Per-friend volume popup: "Volume for X", a 0-200% slider, closes when you
+// click elsewhere or press Esc / Enter.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// The friend the open volume popup is for: (user id, name).
+    static UVOL: RefCell<Option<(u64, String)>> = const { RefCell::new(None) };
+}
+
+/// Bar position inside the popup: (left, right, top, bottom).
+fn uvol_bar(dpi: i32, w: i32) -> (i32, i32, i32, i32) {
+    let top = sc(dpi, 36);
+    (sc(dpi, 12), w - sc(dpi, 56), top, top + sc(dpi, 8))
+}
+
+unsafe fn open_user_volume(owner: HWND, uid: u64, name: String, pt: POINT) {
+    let dpi = with_ui(|u| u.dpi).unwrap_or(96);
+    UVOL.with(|u| *u.borrow_mut() = Some((uid, name)));
+    let (w, h) = (sc(dpi, 280), sc(dpi, 60));
+    let x = pt.x.min(GetSystemMetrics(SM_CXSCREEN) - w).max(0);
+    let y = pt.y.min(GetSystemMetrics(SM_CYSCREEN) - h).max(0);
+    let cls = wide("tinycord_uvol");
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        cls.as_ptr(),
+        null(),
+        WS_POPUP | WS_BORDER,
+        x,
+        y,
+        w,
+        h,
+        owner,
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if hwnd.is_null() {
+        return;
+    }
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+}
+
+unsafe fn uvol_set(hwnd: HWND, pct: i32) {
+    let Some(uid) = UVOL.with(|u| u.borrow().as_ref().map(|x| x.0)) else { return };
+    let mut v = pct.clamp(0, crate::voice::USER_VOL_MAX as i32);
+    if (v - 100).abs() <= 4 {
+        v = 100; // easy to land back on 100%
+    }
+    crate::voice::set_user_volume(uid, v as u16);
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn uvol_set_from_x(hwnd: HWND, x: i32) {
+    let dpi = with_ui(|u| u.dpi).unwrap_or(96);
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let (l, r, _, _) = uvol_bar(dpi, rc.right);
+    let frac = ((x - l) as f32 / (r - l).max(1) as f32).clamp(0.0, 1.0);
+    uvol_set(hwnd, (frac * crate::voice::USER_VOL_MAX as f32).round() as i32);
+}
+
+unsafe extern "system" fn uvol_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let x_of = |lp: LPARAM| (lp & 0xFFFF) as u16 as i16 as i32;
+    let cur = || UVOL.with(|u| u.borrow().as_ref().map(|x| crate::voice::user_volume(x.0) as i32)).unwrap_or(100);
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            uvol_set_from_x(hwnd, x_of(lp));
+            0
         }
-        let flags = MF_STRING | if v == cur { MF_CHECKED } else { 0 };
-        AppendMenuW(menu, flags, 1000 + v as usize, w.as_ptr());
-    }
-    if !VOL_STEPS.contains(&cur) {
-        let w = wide(&format!("{cur}% (now)"));
-        AppendMenuW(menu, MF_STRING | MF_CHECKED | MF_GRAYED, 0, w.as_ptr());
-    }
-    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
-    DestroyMenu(menu);
-    if pick >= 1000 {
-        let v = (pick - 1000) as u16;
-        crate::voice::set_user_volume(row.id, v);
-        store::save_settings();
-        state::set_status(if v == 0 { format!("{name} silenced (only for you)") } else { format!("{name}: {v}%") });
-        state::changed();
+        WM_MOUSEMOVE => {
+            if GetCapture() == hwnd {
+                uvol_set_from_x(hwnd, x_of(lp));
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as i32;
+            uvol_set(hwnd, cur() + if delta > 0 { 5 } else { -5 });
+            0
+        }
+        WM_KEYDOWN => {
+            match wp as u16 {
+                VK_LEFT | VK_DOWN => uvol_set(hwnd, cur() - 5),
+                VK_RIGHT | VK_UP => uvol_set(hwnd, cur() + 5),
+                VK_ESCAPE | VK_RETURN => {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            if (wp & 0xFFFF) as u32 == WA_INACTIVE {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            0
+        }
+        WM_DESTROY => {
+            if let Some((uid, name)) = UVOL.with(|u| u.borrow_mut().take()) {
+                let v = crate::voice::user_volume(uid);
+                store::save_settings();
+                state::set_status(if v == 0 { format!("{name} silenced (only for you)") } else { format!("{name}: {v}%") });
+                state::changed();
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+            let old_bmp = SelectObject(mem, bmp as _);
+            let bg = CreateSolidBrush(rgb(255, 255, 255));
+            FillRect(mem, &rc, bg);
+            DeleteObject(bg as _);
+            let (dpi, font, bold) = with_ui(|u| (u.dpi, u.font, u.bold)).unwrap_or((96, null_mut(), null_mut()));
+            SetBkMode(mem, TRANSPARENT as i32);
+            let name = UVOL.with(|u| u.borrow().as_ref().map(|x| x.1.clone())).unwrap_or_default();
+            let v = cur();
+
+            // Title
+            SelectObject(mem, bold as _);
+            SetTextColor(mem, rgb(30, 30, 30));
+            let mut tr = RECT { left: sc(dpi, 12), top: sc(dpi, 6), right: rc.right - sc(dpi, 8), bottom: sc(dpi, 28) };
+            let t = wide(&format!("Volume for {name}"));
+            DrawTextW(mem, t.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            // Bar: grey track, blue up to the value, tick at 100%.
+            let (l, r, top, bottom) = uvol_bar(dpi, rc.right);
+            let fill = |x0: i32, x1: i32, y0: i32, y1: i32, color: COLORREF| {
+                let b = CreateSolidBrush(color);
+                FillRect(mem, &RECT { left: x0, top: y0, right: x1.max(x0), bottom: y1 }, b);
+                DeleteObject(b as _);
+            };
+            let max = crate::voice::USER_VOL_MAX as f32;
+            let at = |p: f32| l + ((r - l) as f32 * (p / max).clamp(0.0, 1.0)) as i32;
+            fill(l, r, top, bottom, rgb(215, 215, 220));
+            fill(l, at(v as f32), top, bottom, if v == 0 { rgb(160, 160, 165) } else { rgb(88, 101, 242) });
+            let mid = at(100.0);
+            fill(mid, mid + 1, top - sc(dpi, 3), bottom + sc(dpi, 3), rgb(150, 150, 158));
+            // Round handle
+            let hx = at(v as f32);
+            let hr = sc(dpi, 7);
+            let cy = (top + bottom) / 2;
+            let hb = CreateSolidBrush(rgb(255, 255, 255));
+            let pen = CreatePen(PS_SOLID, 1, rgb(150, 150, 158));
+            let ob = SelectObject(mem, hb as _);
+            let op = SelectObject(mem, pen as _);
+            Ellipse(mem, hx - hr, cy - hr, hx + hr + 1, cy + hr + 1);
+            SelectObject(mem, ob);
+            SelectObject(mem, op);
+            DeleteObject(hb as _);
+            DeleteObject(pen as _);
+
+            // Value
+            SelectObject(mem, font as _);
+            SetTextColor(mem, rgb(60, 60, 66));
+            let mut vr = RECT { left: r + sc(dpi, 12), top: top - sc(dpi, 10), right: rc.right - sc(dpi, 4), bottom: bottom + sc(dpi, 10) };
+            let t = wide(&if v == 0 { "off".to_string() } else { format!("{v}%") });
+            DrawTextW(mem, t.as_ptr(), -1, &mut vr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+            BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old_bmp);
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
@@ -1078,8 +1253,8 @@ unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
     if di.CtlID != ID_LIST as u32 || di.itemID == u32::MAX {
         return;
     }
-    let Some((row, font, bold, dpi)) =
-        with_ui(|u| (u.rows.get(di.itemID as usize).cloned(), u.font, u.bold, u.dpi))
+    let Some((row, font, bold, tagfont, dpi)) =
+        with_ui(|u| (u.rows.get(di.itemID as usize).cloned(), u.font, u.bold, u.tagfont, u.dpi))
     else {
         return;
     };
@@ -1125,27 +1300,10 @@ unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
             );
             rc.left = x + d + sc(dpi, 6);
             if row.live {
-                // Red "LIVE" tag on the right, like Discord.
-                let (tw, th) = (sc(dpi, 32), sc(dpi, 14));
-                let tr = RECT {
-                    left: rc.right - tw - sc(dpi, 6),
-                    top: (rc.top + rc.bottom - th) / 2,
-                    right: rc.right - sc(dpi, 6),
-                    bottom: (rc.top + rc.bottom + th) / 2,
-                };
-                let red = CreateSolidBrush(rgb(237, 66, 69));
-                let ob = SelectObject(hdc, red as _);
-                let op = SelectObject(hdc, GetStockObject(NULL_PEN));
-                RoundRect(hdc, tr.left, tr.top, tr.right + 1, tr.bottom + 1, sc(dpi, 6), sc(dpi, 6));
-                SelectObject(hdc, ob);
-                SelectObject(hdc, op);
-                DeleteObject(red as _);
-                SelectObject(hdc, bold as _);
-                SetTextColor(hdc, rgb(255, 255, 255));
-                let mut tr2 = tr;
-                let t = wide("LIVE");
-                DrawTextW(hdc, t.as_ptr(), -1, &mut tr2, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-                rc.right = tr.left - sc(dpi, 4);
+                // Small red "LIVE" on the right.
+                let x = rc.right - sc(dpi, 6) - live_tag_w(hdc, dpi, tagfont);
+                draw_live_tag(hdc, x, (rc.top + rc.bottom) / 2, dpi, tagfont, LIVE_LIGHT_BG);
+                rc.right = x;
                 SelectObject(hdc, if row.talking { bold } else { font } as _);
                 SetTextColor(
                     hdc,
@@ -1159,13 +1317,13 @@ unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
                 );
             }
             if row.viewer {
-                // Name, cut short if needed, then the eye right after it.
-                rc.right = (rc.left + text_w(hdc, &row.text)).min(rc.right - eye_w(dpi));
+                // Name, cut short if needed, then the triangle right after it.
+                rc.right = (rc.left + text_w(hdc, &row.text)).min(rc.right - viewer_w(dpi));
             }
             let t = wide(&row.text);
             DrawTextW(hdc, t.as_ptr(), -1, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
             if row.viewer {
-                draw_eye(hdc, rc.right, (rc.top + rc.bottom) / 2, dpi, EYE_LIGHT_BG);
+                draw_viewer_mark(hdc, rc.right, (rc.top + rc.bottom) / 2, dpi, VIEWER_LIGHT_BG);
             }
         }
     }
@@ -1175,10 +1333,13 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
-/// Soft cyan "watching your stream" eye: on the dark overlay, and on the
+/// Soft cyan "watching your stream" mark: on the dark overlay, and on the
 /// white member list.
-const EYE_DARK_BG: COLORREF = rgb(95, 190, 205);
-const EYE_LIGHT_BG: COLORREF = rgb(25, 140, 160);
+const VIEWER_DARK_BG: COLORREF = rgb(95, 190, 205);
+const VIEWER_LIGHT_BG: COLORREF = rgb(25, 140, 160);
+/// Red of the small "LIVE" tag.
+const LIVE_DARK_BG: COLORREF = rgb(255, 95, 95);
+const LIVE_LIGHT_BG: COLORREF = rgb(225, 50, 55);
 
 /// Width of `s` in the font selected into `hdc`.
 unsafe fn text_w(hdc: HDC, s: &str) -> i32 {
@@ -1188,61 +1349,47 @@ unsafe fn text_w(hdc: HDC, s: &str) -> i32 {
     sz.cx
 }
 
-/// Width of the eye icon (plus the gap before it).
-fn eye_w(dpi: i32) -> i32 {
-    sc(dpi, 14) + sc(dpi, 6)
+/// Width of the viewer mark (plus the gap before it).
+fn viewer_w(dpi: i32) -> i32 {
+    sc(dpi, 7) + sc(dpi, 6)
 }
 
-/// Draw a small eye: an outlined almond with a filled pupil. `x` is where
-/// the gap before it starts, `cy` the line's middle.
-unsafe fn draw_eye(hdc: HDC, x: i32, cy: i32, dpi: i32, color: COLORREF) {
+/// Draw a small "play" triangle (someone watching our stream). `x` is
+/// where the gap before it starts, `cy` the line's middle.
+unsafe fn draw_viewer_mark(hdc: HDC, x: i32, cy: i32, dpi: i32, color: COLORREF) {
     let x = x + sc(dpi, 6);
-    let w = sc(dpi, 14);
-    let h = sc(dpi, 9);
-    let pen = CreatePen(PS_SOLID, (sc(dpi, 3) / 2).max(1), color);
-    let op = SelectObject(hdc, pen as _);
-    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    Ellipse(hdc, x, cy - h / 2, x + w, cy - h / 2 + h);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    DeleteObject(pen as _);
+    let (w, h) = (sc(dpi, 7), sc(dpi, 8));
+    let pts = [
+        POINT { x, y: cy - h / 2 },
+        POINT { x: x + w, y: cy },
+        POINT { x, y: cy - h / 2 + h },
+    ];
     let br = CreateSolidBrush(color);
     let ob = SelectObject(hdc, br as _);
     let op = SelectObject(hdc, GetStockObject(NULL_PEN));
-    let p = sc(dpi, 5);
-    let px = x + (w - p) / 2;
-    let py = cy - p / 2;
-    Ellipse(hdc, px, py, px + p + 1, py + p + 1);
+    Polygon(hdc, pts.as_ptr(), 3);
     SelectObject(hdc, ob);
     SelectObject(hdc, op);
     DeleteObject(br as _);
 }
 
-/// Size of the red "LIVE" pill (plus the gap before it) in the current font.
-unsafe fn live_tag_w(hdc: HDC, dpi: i32) -> i32 {
-    text_w(hdc, "LIVE") + sc(dpi, 10) + sc(dpi, 8)
+/// Width of the small "LIVE" tag (plus the gap before it).
+unsafe fn live_tag_w(hdc: HDC, dpi: i32, tagfont: HFONT) -> i32 {
+    let prev = SelectObject(hdc, tagfont as _);
+    let w = text_w(hdc, "LIVE");
+    SelectObject(hdc, prev);
+    w + sc(dpi, 7)
 }
 
-/// Draw the red "LIVE" pill; `x` is where the gap before it starts.
-unsafe fn draw_live_tag(hdc: HDC, x: i32, cy: i32, dpi: i32) {
-    let x = x + sc(dpi, 8);
-    let t: Vec<u16> = "LIVE".encode_utf16().collect();
-    let mut sz = SIZE { cx: 0, cy: 0 };
-    GetTextExtentPoint32W(hdc, t.as_ptr(), t.len() as i32, &mut sz);
-    let tw = sz.cx + sc(dpi, 10);
-    let th = sz.cy.max(sc(dpi, 15));
-    let r = RECT { left: x, top: cy - th / 2, right: x + tw, bottom: cy - th / 2 + th };
-    let red = CreateSolidBrush(rgb(237, 66, 69));
-    let ob = SelectObject(hdc, red as _);
-    let op = SelectObject(hdc, GetStockObject(NULL_PEN));
-    RoundRect(hdc, r.left, r.top, r.right + 1, r.bottom + 1, sc(dpi, 6), sc(dpi, 6));
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    DeleteObject(red as _);
-    SetTextColor(hdc, rgb(255, 255, 255));
-    let mut r2 = r;
+/// Draw the small red "LIVE" text; `x` is where the gap before it starts.
+unsafe fn draw_live_tag(hdc: HDC, x: i32, cy: i32, dpi: i32, tagfont: HFONT, color: COLORREF) {
+    let prev = SelectObject(hdc, tagfont as _);
+    SetTextColor(hdc, color);
+    let x = x + sc(dpi, 7);
+    let mut r = RECT { left: x, top: cy - sc(dpi, 10), right: x + text_w(hdc, "LIVE") + 1, bottom: cy + sc(dpi, 10) };
     let t = wide("LIVE");
-    DrawTextW(hdc, t.as_ptr(), -1, &mut r2, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    DrawTextW(hdc, t.as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    SelectObject(hdc, prev);
 }
 
 const SENS_MIN_DB: f32 = -80.0;
@@ -1858,7 +2005,7 @@ struct OvLine {
     dim: bool,
     /// Our own line while we're live: red "LIVE" tag after the name.
     live: bool,
-    /// Watching our stream: soft cyan eye after the name.
+    /// Watching our stream: small soft cyan triangle after the name.
     viewer: bool,
     /// After the LIVE tag: "+2" = viewers who aren't in this channel.
     extra: String,
@@ -1894,13 +2041,13 @@ fn overlay_lines() -> Vec<OvLine> {
 }
 
 /// Width of what comes after the name on an overlay line.
-unsafe fn ov_suffix_w(hdc: HDC, l: &OvLine, dpi: i32) -> i32 {
+unsafe fn ov_suffix_w(hdc: HDC, l: &OvLine, dpi: i32, tagfont: HFONT) -> i32 {
     let mut w = 0;
     if l.viewer {
-        w += eye_w(dpi);
+        w += viewer_w(dpi);
     }
     if l.live {
-        w += live_tag_w(hdc, dpi);
+        w += live_tag_w(hdc, dpi, tagfont);
         if !l.extra.is_empty() {
             w += sc(dpi, 5) + text_w(hdc, &l.extra);
         }
@@ -1910,7 +2057,9 @@ unsafe fn ov_suffix_w(hdc: HDC, l: &OvLine, dpi: i32) -> i32 {
 
 unsafe fn update_overlay() {
     let lines = overlay_lines();
-    let Some((ov, old, ofont, dpi)) = with_ui(|u| (u.overlay, u.overlay_lines.clone(), u.ofont, u.dpi)) else {
+    let Some((ov, old, ofont, tagfont, dpi)) =
+        with_ui(|u| (u.overlay, u.overlay_lines.clone(), u.ofont, u.tagfont, u.dpi))
+    else {
         return;
     };
     if lines == old {
@@ -1926,7 +2075,7 @@ unsafe fn update_overlay() {
     let prev = SelectObject(hdc, ofont as _);
     let mut w = 0;
     for l in &lines {
-        w = w.max(text_w(hdc, &l.text) + ov_suffix_w(hdc, l, dpi));
+        w = w.max(text_w(hdc, &l.text) + ov_suffix_w(hdc, l, dpi, tagfont));
     }
     SelectObject(hdc, prev);
     ReleaseDC(ov, hdc);
@@ -1963,7 +2112,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             let bg = CreateSolidBrush(rgb(18, 18, 22));
             FillRect(mem, &rc, bg);
             DeleteObject(bg as _);
-            if let Some((lines, ofont, dpi)) = with_ui(|u| (u.overlay_lines.clone(), u.ofont, u.dpi)) {
+            if let Some((lines, ofont, tagfont, dpi)) =
+                with_ui(|u| (u.overlay_lines.clone(), u.ofont, u.tagfont, u.dpi))
+            {
                 SelectObject(mem, ofont as _);
                 SetBkMode(mem, TRANSPARENT as i32);
                 let line_h = sc(dpi, 22);
@@ -1989,9 +2140,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                             rgb(215, 215, 220)
                         },
                     );
-                    // Name, cut short if needed so the eye / LIVE tag fit.
+                    // Name, cut short if needed so the triangle / LIVE tag fit.
                     let left = x + d + sc(dpi, 8);
-                    let right = rc.right - sc(dpi, 4) - ov_suffix_w(mem, l, dpi);
+                    let right = rc.right - sc(dpi, 4) - ov_suffix_w(mem, l, dpi, tagfont);
                     let name_right = (left + text_w(mem, &l.text)).min(right);
                     let mut r = RECT { left, top, right: name_right, bottom: top + line_h };
                     let t = wide(&l.text);
@@ -1999,12 +2150,12 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     let cy = top + line_h / 2;
                     let mut cx = name_right;
                     if l.viewer {
-                        draw_eye(mem, cx, cy, dpi, EYE_DARK_BG);
-                        cx += eye_w(dpi);
+                        draw_viewer_mark(mem, cx, cy, dpi, VIEWER_DARK_BG);
+                        cx += viewer_w(dpi);
                     }
                     if l.live {
-                        draw_live_tag(mem, cx, cy, dpi);
-                        cx += live_tag_w(mem, dpi);
+                        draw_live_tag(mem, cx, cy, dpi, tagfont, LIVE_DARK_BG);
+                        cx += live_tag_w(mem, dpi, tagfont);
                         if !l.extra.is_empty() {
                             SetTextColor(mem, rgb(170, 170, 176));
                             let mut r = RECT { left: cx + sc(dpi, 5), top, right: rc.right, bottom: top + line_h };

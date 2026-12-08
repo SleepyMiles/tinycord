@@ -8,6 +8,9 @@ pub struct StoredPacket {
     pub packet: Bytes,
     // We need to store this as it's possible that a user can change config modes.
     pub decrypted: bool,
+    /// tinycord patch: bytes at the end of the RTP payload that are not Opus
+    /// data (transport tag + nonce, RTP padding, DAVE trailer).
+    pub payload_end_pad: usize,
 }
 
 /// Determines whether an SSRC's packets should be decoded.
@@ -194,6 +197,12 @@ impl PlayoutBuffer {
 
     pub fn next_seq(&self) -> RtpSequence {
         self.next_seq
+    }
+
+    /// tinycord patch: the packet that will play next, if it's already here
+    /// (its in-band FEC can rebuild a lost packet just before it).
+    pub fn peek_next(&self) -> Option<&StoredPacket> {
+        self.buffer.front().and_then(Option::as_ref)
     }
 }
 
