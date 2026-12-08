@@ -145,6 +145,9 @@ pub mod video_hook {
     pub static PLI_REQUEST: AtomicU32 = AtomicU32::new(0);
     /// Our SSRC on the video connection (RTCP sender SSRC).
     pub static SELF_SSRC: AtomicU32 = AtomicU32::new(0);
+    /// Clear RTCP packets (e.g. NACKs) to send on the video connection;
+    /// sent with the next incoming video packet.
+    pub static RTCP_OUT: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 
     /// Called with each decrypted RTCP packet on a `video_send` connection.
     pub static RTCP_SINK: RwLock<Option<fn(&[u8])>> = RwLock::new(None);

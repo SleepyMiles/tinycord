@@ -210,6 +210,26 @@ impl UdpRx {
                 Err(e) => warn!("keyframe request encrypt failed: {e:?}"),
             }
         }
+
+        // tinycord patch: other RTCP the viewer asked to send (lost-packet
+        // requests). The first 8 bytes stay in the clear.
+        let out = std::mem::take(
+            &mut *crate::video_hook::RTCP_OUT.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        for mut pkt in out {
+            if pkt.len() < 8 {
+                continue;
+            }
+            self.pli_counter = self.pli_counter.wrapping_add(1);
+            match self.cipher.encrypt_raw(&mut pkt, 8, self.pli_counter) {
+                Ok(()) => {
+                    if let Err(e) = self.udp_socket.try_send(&pkt) {
+                        debug!("RTCP send failed: {e}");
+                    }
+                },
+                Err(e) => debug!("RTCP encrypt failed: {e:?}"),
+            }
+        }
     }
 
     async fn process_udp_message(&mut self, interconnect: &Interconnect, mut packet: BytesMut) {

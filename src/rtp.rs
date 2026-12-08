@@ -250,6 +250,42 @@ pub fn parse_feedback(buf: &[u8], media_ssrc: u32) -> Vec<Feedback> {
     out
 }
 
+/// RTCP generic NACK (RFC 4585): "please send these packets again".
+/// `seqs` should be in order; each (PID, BLP) entry covers 17 numbers.
+pub fn nack(sender: u32, media: u32, seqs: &[u16]) -> Vec<u8> {
+    let mut fci: Vec<(u16, u16)> = Vec::new();
+    let mut i = 0;
+    while i < seqs.len() {
+        let pid = seqs[i];
+        let mut blp = 0u16;
+        let mut j = i + 1;
+        while j < seqs.len() {
+            let d = seqs[j].wrapping_sub(pid);
+            if d == 0 {
+                j += 1;
+                continue;
+            }
+            if d > 16 {
+                break;
+            }
+            blp |= 1 << (d - 1);
+            j += 1;
+        }
+        fci.push((pid, blp));
+        i = j;
+    }
+    let words = 2 + fci.len() as u16;
+    let mut out = vec![0x81, 205];
+    out.extend_from_slice(&words.to_be_bytes());
+    out.extend_from_slice(&sender.to_be_bytes());
+    out.extend_from_slice(&media.to_be_bytes());
+    for (pid, blp) in fci {
+        out.extend_from_slice(&pid.to_be_bytes());
+        out.extend_from_slice(&blp.to_be_bytes());
+    }
+    out
+}
+
 /// RTCP sender report: maps our RTP clock to wall-clock time, which is what
 /// lets viewers keep the stream's audio and video in sync.
 /// Returns (clear 8-byte header, body to encrypt).
@@ -351,6 +387,24 @@ mod tests {
         assert!(fu > 0 && single > 0);
         assert_eq!(asm.lost_frames, 0);
         assert_eq!(decoded, produced, "every frame sent should decode");
+    }
+
+    #[test]
+    fn nack_round_trip() {
+        let seqs = [65530u16, 65531, 65535, 2, 40, 41, 56];
+        let pkt = nack(7, 0xABCD, &seqs);
+        assert_eq!(pkt.len(), 12 + 2 * 4); // {65530..2} and {40..56}
+        let got = parse_feedback(&pkt, 0xABCD);
+        let mut want: Vec<u16> = seqs.to_vec();
+        want.sort_by_key(|s| s.wrapping_sub(65530));
+        match &got[..] {
+            [Feedback::Nack(s)] => {
+                let mut s = s.clone();
+                s.sort_by_key(|x| x.wrapping_sub(65530));
+                assert_eq!(s, want);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

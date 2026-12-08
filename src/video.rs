@@ -46,7 +46,16 @@ pub struct Assembler {
     next_start: Option<u64>,
     gap: bool,
     pub lost_frames: u64,
+    /// Missing packets we asked to get again: when last asked, and how often.
+    nacked: BTreeMap<u64, (Instant, u8)>,
 }
+
+/// How long an incomplete frame waits for missing packets (asked for again
+/// with NACKs) before we give up on it.
+const FRAME_WAIT: Duration = Duration::from_millis(350);
+/// Ask again for a still-missing packet after this long, at most 3 times.
+const NACK_RETRY: Duration = Duration::from_millis(100);
+const NACK_TRIES: u8 = 3;
 
 impl Default for Assembler {
     fn default() -> Self {
@@ -56,7 +65,7 @@ impl Default for Assembler {
 
 impl Assembler {
     pub fn new() -> Self {
-        Self { packets: BTreeMap::new(), highest: None, next_start: None, gap: false, lost_frames: 0 }
+        Self { packets: BTreeMap::new(), highest: None, next_start: None, gap: false, lost_frames: 0, nacked: BTreeMap::new() }
     }
 
     /// Turn a 16-bit sequence number into a continuous 64-bit one.
@@ -81,6 +90,39 @@ impl Assembler {
         }
         self.packets.entry(ext).or_insert_with(|| Pkt { marker, body: body.to_vec(), arrived: now });
         self.assemble(now)
+    }
+
+    /// Packets missing before the newest one that are worth asking for
+    /// again (each at most `NACK_TRIES` times, `NACK_RETRY` apart).
+    pub fn to_nack(&mut self, now: Instant) -> Vec<u16> {
+        let (Some(start), Some(high)) = (self.next_start, self.highest) else {
+            return Vec::new();
+        };
+        self.nacked = self.nacked.split_off(&start);
+        // A huge hole means the stream restarted, not packet loss.
+        if high.saturating_sub(start) > 1000 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for k in start..high {
+            if self.packets.contains_key(&k) {
+                continue;
+            }
+            match self.nacked.get_mut(&k) {
+                Some((at, tries)) => {
+                    if *tries < NACK_TRIES && now.duration_since(*at) >= NACK_RETRY {
+                        *at = now;
+                        *tries += 1;
+                        out.push(k as u16);
+                    }
+                }
+                None => {
+                    self.nacked.insert(k, (now, 1));
+                    out.push(k as u16);
+                }
+            }
+        }
+        out
     }
 
     fn skip_through_marker(&mut self, from: u64) -> bool {
@@ -136,7 +178,7 @@ impl Assembler {
             }
             // Incomplete. Wait a little for late packets, then give up on it.
             let oldest = self.packets.values().map(|p| p.arrived).min();
-            let stale = oldest.is_some_and(|t| now.duration_since(t) > Duration::from_millis(120));
+            let stale = oldest.is_some_and(|t| now.duration_since(t) > FRAME_WAIT);
             if stale || self.packets.len() > 3000 {
                 self.gap = true;
                 self.lost_frames += 1;
@@ -365,6 +407,9 @@ struct Live {
     dave_fail: u64,
     last_log: Instant,
     bad_pt_logged: bool,
+    /// Lost packets asked for again, and resent copies that arrived.
+    nacks: u64,
+    resent: u64,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
@@ -421,6 +466,8 @@ pub fn start(user: u64) {
         dave_fail: 0,
         last_log: Instant::now(),
         bad_pt_logged: false,
+        nacks: 0,
+        resent: 0,
     });
     std::thread::Builder::new()
         .name("video".into())
@@ -456,10 +503,17 @@ fn request_keyframe(l: &mut Live, now: Instant) {
 fn on_video(pkt: &VideoRtp<'_>, dave: &RwLock<Option<davey::DaveSession>>) {
     let mut guard = LIVE.lock();
     let Some(l) = guard.as_mut() else { return };
-    if pkt.payload_type == RTX_PT {
-        return; // retransmissions: we never ask for them
-    }
-    if pkt.payload_type != H264_PT {
+    // A packet we asked to get again (RFC 4588): it comes on its own SSRC,
+    // and its payload starts with the original sequence number.
+    let (seq, body, resent) = if pkt.payload_type == RTX_PT {
+        if l.ssrc == 0 || pkt.body.len() < 3 {
+            return;
+        }
+        (u16::from_be_bytes([pkt.body[0], pkt.body[1]]), &pkt.body[2..], true)
+    } else {
+        (pkt.seq, pkt.body, false)
+    };
+    if !resent && pkt.payload_type != H264_PT {
         if !l.bad_pt_logged {
             tracing::warn!("video packet with payload type {} (expected {H264_PT})", pkt.payload_type);
             l.bad_pt_logged = true;
@@ -469,12 +523,23 @@ fn on_video(pkt: &VideoRtp<'_>, dave: &RwLock<Option<davey::DaveSession>>) {
     if l.ssrc == 0 {
         l.ssrc = pkt.ssrc;
         tracing::info!("video: first packet, ssrc {}", pkt.ssrc);
-    } else if pkt.ssrc != l.ssrc {
+    } else if !resent && pkt.ssrc != l.ssrc {
         return;
     }
     let now = Instant::now();
     l.packets += 1;
-    for f in l.asm.push(pkt.seq, pkt.marker, pkt.body, now) {
+    l.resent += resent as u64;
+    let frames = l.asm.push(seq, pkt.marker, body, now);
+    let missing = l.asm.to_nack(now);
+    if !missing.is_empty() {
+        l.nacks += missing.len() as u64;
+        let me = video_hook::SELF_SSRC.load(Ordering::Relaxed);
+        let mut q = video_hook::RTCP_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 8 {
+            q.push(crate::rtp::nack(me, l.ssrc, &missing));
+        }
+    }
+    for f in frames {
         if f.after_loss {
             l.need_key = true;
             l.waiting_since = now;
@@ -521,8 +586,8 @@ fn on_video(pkt: &VideoRtp<'_>, dave: &RwLock<Option<davey::DaveSession>>) {
     }
     if now.duration_since(l.last_log) > Duration::from_secs(10) {
         tracing::info!(
-            "video: {} packets, {} frames, {} lost, {} DAVE failures",
-            l.packets, l.frames, l.asm.lost_frames, l.dave_fail
+            "video: {} packets, {} frames, {} lost, {} DAVE failures, asked again for {}, got {} back",
+            l.packets, l.frames, l.asm.lost_frames, l.dave_fail, l.nacks, l.resent
         );
         l.last_log = now;
     }
@@ -787,7 +852,7 @@ mod tests {
             }
             seq = seq.wrapping_add(n as u16);
         }
-        // Frame 20 is lost; it is given up on once it's 120 ms stale.
+        // Frame 20 is lost; it is given up on once it's FRAME_WAIT stale.
         let late = now + Duration::from_secs(5);
         for f in asm.push(seq, true, &[0x09, 0x10], late) {
             frames_out += 1;

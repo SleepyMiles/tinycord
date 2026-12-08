@@ -71,6 +71,8 @@ struct Row {
     dim: bool,
     here: bool,
     live: bool,
+    /// Watching our stream: soft cyan eye after the name.
+    viewer: bool,
 }
 
 struct Ui {
@@ -864,6 +866,7 @@ fn build_rows() -> Vec<Row> {
             dim: false,
             here,
             live: false,
+            viewer: false,
         });
         for (uid, name, vs) in s.members_of(g, ch.id) {
             let mut text = name;
@@ -883,9 +886,6 @@ fn build_rows() -> Vec<Row> {
                     100 => {}
                     v => text.push_str(&format!("  ({v}%)")),
                 }
-                if s.live.as_ref().is_some_and(|l| l.viewers.contains(&uid)) {
-                    text.push_str("  (watching you)");
-                }
             }
             rows.push(Row {
                 kind: RowKind::Member,
@@ -896,6 +896,7 @@ fn build_rows() -> Vec<Row> {
                 dim: vs.mute || vs.deaf,
                 here,
                 live: vs.streaming || (me && s.live.is_some()),
+                viewer: s.live.as_ref().is_some_and(|l| l.viewers.contains(&uid)),
             });
         }
     }
@@ -1157,14 +1158,91 @@ unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
                     },
                 );
             }
+            if row.viewer {
+                // Name, cut short if needed, then the eye right after it.
+                rc.right = (rc.left + text_w(hdc, &row.text)).min(rc.right - eye_w(dpi));
+            }
             let t = wide(&row.text);
             DrawTextW(hdc, t.as_ptr(), -1, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if row.viewer {
+                draw_eye(hdc, rc.right, (rc.top + rc.bottom) / 2, dpi, EYE_LIGHT_BG);
+            }
         }
     }
 }
 
-fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+/// Soft cyan "watching your stream" eye: on the dark overlay, and on the
+/// white member list.
+const EYE_DARK_BG: COLORREF = rgb(95, 190, 205);
+const EYE_LIGHT_BG: COLORREF = rgb(25, 140, 160);
+
+/// Width of `s` in the font selected into `hdc`.
+unsafe fn text_w(hdc: HDC, s: &str) -> i32 {
+    let t: Vec<u16> = s.encode_utf16().collect();
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    GetTextExtentPoint32W(hdc, t.as_ptr(), t.len() as i32, &mut sz);
+    sz.cx
+}
+
+/// Width of the eye icon (plus the gap before it).
+fn eye_w(dpi: i32) -> i32 {
+    sc(dpi, 14) + sc(dpi, 6)
+}
+
+/// Draw a small eye: an outlined almond with a filled pupil. `x` is where
+/// the gap before it starts, `cy` the line's middle.
+unsafe fn draw_eye(hdc: HDC, x: i32, cy: i32, dpi: i32, color: COLORREF) {
+    let x = x + sc(dpi, 6);
+    let w = sc(dpi, 14);
+    let h = sc(dpi, 9);
+    let pen = CreatePen(PS_SOLID, (sc(dpi, 3) / 2).max(1), color);
+    let op = SelectObject(hdc, pen as _);
+    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    Ellipse(hdc, x, cy - h / 2, x + w, cy - h / 2 + h);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(pen as _);
+    let br = CreateSolidBrush(color);
+    let ob = SelectObject(hdc, br as _);
+    let op = SelectObject(hdc, GetStockObject(NULL_PEN));
+    let p = sc(dpi, 5);
+    let px = x + (w - p) / 2;
+    let py = cy - p / 2;
+    Ellipse(hdc, px, py, px + p + 1, py + p + 1);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br as _);
+}
+
+/// Size of the red "LIVE" pill (plus the gap before it) in the current font.
+unsafe fn live_tag_w(hdc: HDC, dpi: i32) -> i32 {
+    text_w(hdc, "LIVE") + sc(dpi, 10) + sc(dpi, 8)
+}
+
+/// Draw the red "LIVE" pill; `x` is where the gap before it starts.
+unsafe fn draw_live_tag(hdc: HDC, x: i32, cy: i32, dpi: i32) {
+    let x = x + sc(dpi, 8);
+    let t: Vec<u16> = "LIVE".encode_utf16().collect();
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    GetTextExtentPoint32W(hdc, t.as_ptr(), t.len() as i32, &mut sz);
+    let tw = sz.cx + sc(dpi, 10);
+    let th = sz.cy.max(sc(dpi, 15));
+    let r = RECT { left: x, top: cy - th / 2, right: x + tw, bottom: cy - th / 2 + th };
+    let red = CreateSolidBrush(rgb(237, 66, 69));
+    let ob = SelectObject(hdc, red as _);
+    let op = SelectObject(hdc, GetStockObject(NULL_PEN));
+    RoundRect(hdc, r.left, r.top, r.right + 1, r.bottom + 1, sc(dpi, 6), sc(dpi, 6));
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(red as _);
+    SetTextColor(hdc, rgb(255, 255, 255));
+    let mut r2 = r;
+    let t = wide("LIVE");
+    DrawTextW(hdc, t.as_ptr(), -1, &mut r2, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
 }
 
 const SENS_MIN_DB: f32 = -80.0;
@@ -1772,13 +1850,18 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
-/// One overlay line. `live` = the red "you're live" line at the top.
+/// One overlay line: a person in our voice channel.
 #[derive(Clone, PartialEq)]
 struct OvLine {
     text: String,
     talking: bool,
     dim: bool,
+    /// Our own line while we're live: red "LIVE" tag after the name.
     live: bool,
+    /// Watching our stream: soft cyan eye after the name.
+    viewer: bool,
+    /// After the LIVE tag: "+2" = viewers who aren't in this channel.
+    extra: String,
 }
 
 /// Lines for the overlay.
@@ -1787,24 +1870,42 @@ fn overlay_lines() -> Vec<OvLine> {
     if s.overlay == 0 {
         return Vec::new();
     }
-    let mut v = Vec::new();
-    if s.live.is_some() {
-        let names = s.viewer_names();
-        let text = match names.len() {
-            0 => "LIVE".to_string(),
-            n if n <= 3 => format!("LIVE  {}", names.join(", ")),
-            n => format!("LIVE  {}, {} +{}", names[0], names[1], n - 2),
-        };
-        v.push(OvLine { text, talking: false, dim: false, live: true });
+    let Some((g, c)) = s.joined else { return Vec::new() };
+    let members = s.members_of(g, c);
+    let viewers: &[u64] = s.live.as_ref().map_or(&[], |l| &l.viewers[..]);
+    let elsewhere = viewers.iter().filter(|v| !members.iter().any(|m| m.0 == **v)).count();
+    members
+        .into_iter()
+        .map(|(uid, name, vs)| {
+            let live = uid == s.me && s.live.is_some();
+            OvLine {
+                text: name,
+                talking: s.is_speaking(uid),
+                dim: vs.mute || vs.deaf,
+                live,
+                viewer: viewers.contains(&uid),
+                extra: if live && elsewhere > 0 { format!("+{elsewhere}") } else { String::new() },
+            }
+        })
+        // Speakers-only still keeps our own line while live, so the LIVE
+        // tag doesn't vanish.
+        .filter(|l| l.talking || l.live || !s.overlay_speakers_only)
+        .collect()
+}
+
+/// Width of what comes after the name on an overlay line.
+unsafe fn ov_suffix_w(hdc: HDC, l: &OvLine, dpi: i32) -> i32 {
+    let mut w = 0;
+    if l.viewer {
+        w += eye_w(dpi);
     }
-    let Some((g, c)) = s.joined else { return v };
-    v.extend(
-        s.members_of(g, c)
-            .into_iter()
-            .map(|(uid, name, vs)| OvLine { text: name, talking: s.is_speaking(uid), dim: vs.mute || vs.deaf, live: false })
-            .filter(|l| l.talking || !s.overlay_speakers_only),
-    );
-    v
+    if l.live {
+        w += live_tag_w(hdc, dpi);
+        if !l.extra.is_empty() {
+            w += sc(dpi, 5) + text_w(hdc, &l.extra);
+        }
+    }
+    w
 }
 
 unsafe fn update_overlay() {
@@ -1825,10 +1926,7 @@ unsafe fn update_overlay() {
     let prev = SelectObject(hdc, ofont as _);
     let mut w = 0;
     for l in &lines {
-        let t: Vec<u16> = l.text.encode_utf16().collect();
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        GetTextExtentPoint32W(hdc, t.as_ptr(), t.len() as i32, &mut sz);
-        w = w.max(sz.cx);
+        w = w.max(text_w(hdc, &l.text) + ov_suffix_w(hdc, l, dpi));
     }
     SelectObject(hdc, prev);
     ReleaseDC(ov, hdc);
@@ -1874,13 +1972,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     let top = sc(dpi, 4) + line_h * i as i32;
                     let x = sc(dpi, 8);
                     let y = top + (line_h - d) / 2;
-                    let dot = CreateSolidBrush(if l.live {
-                        rgb(237, 66, 69)
-                    } else if l.talking {
-                        rgb(60, 235, 110)
-                    } else {
-                        rgb(90, 90, 96)
-                    });
+                    let dot = CreateSolidBrush(if l.talking { rgb(60, 235, 110) } else { rgb(90, 90, 96) });
                     let ob = SelectObject(mem, dot as _);
                     let op = SelectObject(mem, GetStockObject(NULL_PEN));
                     Ellipse(mem, x, y, x + d + 1, y + d + 1);
@@ -1889,9 +1981,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     DeleteObject(dot as _);
                     SetTextColor(
                         mem,
-                        if l.live {
-                            rgb(255, 120, 120)
-                        } else if l.talking {
+                        if l.talking {
                             rgb(110, 255, 150)
                         } else if l.dim {
                             rgb(130, 130, 136)
@@ -1899,9 +1989,29 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                             rgb(215, 215, 220)
                         },
                     );
-                    let mut r = RECT { left: x + d + sc(dpi, 8), top, right: rc.right - sc(dpi, 4), bottom: top + line_h };
+                    // Name, cut short if needed so the eye / LIVE tag fit.
+                    let left = x + d + sc(dpi, 8);
+                    let right = rc.right - sc(dpi, 4) - ov_suffix_w(mem, l, dpi);
+                    let name_right = (left + text_w(mem, &l.text)).min(right);
+                    let mut r = RECT { left, top, right: name_right, bottom: top + line_h };
                     let t = wide(&l.text);
                     DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    let cy = top + line_h / 2;
+                    let mut cx = name_right;
+                    if l.viewer {
+                        draw_eye(mem, cx, cy, dpi, EYE_DARK_BG);
+                        cx += eye_w(dpi);
+                    }
+                    if l.live {
+                        draw_live_tag(mem, cx, cy, dpi);
+                        cx += live_tag_w(mem, dpi);
+                        if !l.extra.is_empty() {
+                            SetTextColor(mem, rgb(170, 170, 176));
+                            let mut r = RECT { left: cx + sc(dpi, 5), top, right: rc.right, bottom: top + line_h };
+                            let t = wide(&l.extra);
+                            DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                        }
+                    }
                 }
             }
             BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
