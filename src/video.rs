@@ -318,9 +318,51 @@ fn halve(src: &[u8], w: usize, h: usize, stride: usize) -> (Vec<u8>, usize, usiz
     (out, nw, nh)
 }
 
-/// Scale and colour-convert (BT.601 limited range, like libyuv) in one pass:
-/// bilinear on brightness, nearest on colour.
+/// Catmull-Rom taps for output `o` of `n_out` over `n_src` samples:
+/// the 4 source indices (clamped at the edges) and weights summing to 4096.
+fn cubic_taps(o: usize, n_out: usize, n_src: usize) -> ([usize; 4], [i32; 4]) {
+    let p = (o as f64 + 0.5) * n_src as f64 / n_out as f64 - 0.5;
+    let i = p.floor();
+    let t = p - i;
+    let (t2, t3) = (t * t, t * t * t);
+    let f = [
+        (-t3 + 2.0 * t2 - t) / 2.0,
+        (3.0 * t3 - 5.0 * t2 + 2.0) / 2.0,
+        (-3.0 * t3 + 4.0 * t2 + t) / 2.0,
+        (t3 - t2) / 2.0,
+    ];
+    let mut w = f.map(|x| (x * 4096.0).round() as i32);
+    w[1] += 4096 - w.iter().sum::<i32>();
+    let last = n_src as i64 - 1;
+    let idx = [-1i64, 0, 1, 2].map(|k| (i as i64 + k).clamp(0, last) as usize);
+    (idx, w)
+}
+
+/// Bilinear position of output `o` of `n_out` over `n_src` sample centres:
+/// (i0, i1, fraction 0..=255).
+fn linear_taps(o: usize, n_out: usize, n_src: usize) -> (usize, usize, u32) {
+    let p = (((o as i64 * 2 + 1) * n_src as i64 * 256) / (n_out as i64 * 2)) - 128;
+    let p = p.clamp(0, ((n_src - 1) as i64) << 8);
+    let i0 = (p >> 8) as usize;
+    (i0, (i0 + 1).min(n_src - 1), (p & 0xff) as u32)
+}
+
+thread_local! {
+    /// Reused between frames: brightness after the horizontal pass, then
+    /// the two colour planes after theirs (all x64).
+    static CUBIC_TMP: std::cell::RefCell<(Vec<i16>, Vec<i16>, Vec<i16>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// Scale and colour-convert (BT.601 limited range, like libyuv). Brightness:
+/// sharp Catmull-Rom when the window is about the stream's size or bigger,
+/// bilinear (after pre-averaging) when shrinking a lot. Colour: bilinear,
+/// so colour edges aren't blocky.
 pub fn render(pic: &Picture, dw: usize, dh: usize, out: &mut Rendered) {
+    render_with(pic, dw, dh, out, true)
+}
+
+fn render_with(pic: &Picture, dw: usize, dh: usize, out: &mut Rendered, sharp: bool) {
     out.w = dw;
     out.h = dh;
     out.src_w = pic.w;
@@ -348,45 +390,129 @@ pub fn render(pic: &Picture, dw: usize, dh: usize, out: &mut Rendered) {
         Some((b, w, h)) => (&b[..], *w, *h, *w),
         None => (&pic.y[..], pic.w, pic.h, pic.ys),
     };
-    // Column lookup: 16.16 fixed point source positions.
-    let fx = |x: usize, sw: usize| -> i64 {
-        (((x as i64 * 2 + 1) * sw as i64 * 65536) / (dw as i64 * 2)) - 32768
-    };
-    let cols: Vec<(usize, usize, u32, usize)> = (0..dw)
+    let (cw, ch) = (pic.w.div_ceil(2), pic.h.div_ceil(2));
+    let ccols: Vec<(usize, usize, i32)> = (0..dw)
         .map(|x| {
-            let p = fx(x, yw).clamp(0, ((yw - 1) as i64) << 16);
-            let x0 = (p >> 16) as usize;
-            let x1 = (x0 + 1).min(yw - 1);
-            let f = (p & 0xffff) as u32;
-            let cx = ((x * pic.w) / dw / 2).min(pic.w.div_ceil(2) - 1);
-            (x0, x1, f, cx)
+            let (a, b, f) = linear_taps(x, dw, cw);
+            (a, b, f as i32)
         })
         .collect();
-    for y in 0..dh {
-        let p = ((((y as i64 * 2 + 1) * yh as i64 * 65536) / (dh as i64 * 2)) - 32768)
-            .clamp(0, ((yh - 1) as i64) << 16);
-        let y0 = (p >> 16) as usize;
-        let y1 = (y0 + 1).min(yh - 1);
-        let fy = (p & 0xffff) as u32;
-        let r0 = &yp[y0 * ys..];
-        let r1 = &yp[y1 * ys..];
-        let cy = ((y * pic.h) / dh / 2).min(pic.h.div_ceil(2) - 1);
-        let ur = &pic.u[cy * pic.uvs..];
-        let vr = &pic.v[cy * pic.uvs..];
-        let row = &mut out.px[y * dw..(y + 1) * dw];
-        for (o, &(x0, x1, f, cx)) in row.iter_mut().zip(cols.iter()) {
-            let top = r0[x0] as u32 * (65536 - f) + r0[x1] as u32 * f;
-            let bot = r1[x0] as u32 * (65536 - f) + r1[x1] as u32 * f;
-            let luma = ((top as u64 * (65536 - fy) as u64 + bot as u64 * fy as u64) >> 32) as i32;
-            let c = (luma - 16) * 298;
-            let d = ur[cx] as i32 - 128;
-            let e = vr[cx] as i32 - 128;
-            let r = ((c + 409 * e + 128) >> 8).clamp(0, 255) as u32;
-            let g = ((c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u32;
-            let b = ((c + 516 * d + 128) >> 8).clamp(0, 255) as u32;
-            *o = (r << 16) | (g << 8) | b;
+    let cubic = sharp && mip.is_none() && dw * 4 >= yw * 3 && dh * 4 >= yh * 3;
+    let lcols: Vec<(usize, usize, u32)> = if cubic { Vec::new() } else { (0..dw).map(|x| linear_taps(x, dw, yw)).collect() };
+    let hcubic: Vec<([usize; 4], [i32; 4])> = if cubic { (0..dw).map(|x| cubic_taps(x, dw, yw)).collect() } else { Vec::new() };
+    // Big pictures are split over two cores (Discord does this on the GPU).
+    let two = dw * dh >= 300_000;
+
+    CUBIC_TMP.with(|tmp| {
+        let mut tmp = tmp.borrow_mut();
+        let (ytmp, utmp, vtmp) = &mut *tmp;
+        ytmp.resize(if cubic { yh * dw } else { 0 }, 0);
+        utmp.resize(ch * dw, 0);
+        vtmp.resize(ch * dw, 0);
+
+        // 1) Horizontal passes, done once per source row (x64).
+        let hluma = |dst: &mut [i16], first: usize| {
+            for (k, d_row) in dst.chunks_exact_mut(dw).enumerate() {
+                let r = first + k;
+                let row = &yp[r * ys..r * ys + yw];
+                for x in 0..dw {
+                    let (idx, w) = &hcubic[x];
+                    let v = row[idx[0]] as i32 * w[0]
+                        + row[idx[1]] as i32 * w[1]
+                        + row[idx[2]] as i32 * w[2]
+                        + row[idx[3]] as i32 * w[3];
+                    d_row[x] = (v >> 6) as i16;
+                }
+            }
+        };
+        let hchroma = |src: &[u8], dst: &mut [i16]| {
+            for (r, d_row) in dst.chunks_exact_mut(dw).enumerate() {
+                let row = &src[r * pic.uvs..r * pic.uvs + cw];
+                for x in 0..dw {
+                    let (x0, x1, fx) = ccols[x];
+                    d_row[x] = ((row[x0] as i32 * (256 - fx) + row[x1] as i32 * fx) >> 2) as i16;
+                }
+            }
+        };
+        let ymid = ((yh / 2) * dw).min(ytmp.len());
+        let (ya, yb) = ytmp.split_at_mut(ymid);
+        if two {
+            std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    hchroma(&pic.u, utmp);
+                    if cubic {
+                        hluma(ya, 0);
+                    }
+                });
+                hchroma(&pic.v, vtmp);
+                if cubic {
+                    hluma(yb, yh / 2);
+                }
+            });
+        } else {
+            hchroma(&pic.u, utmp);
+            hchroma(&pic.v, vtmp);
+            if cubic {
+                hluma(ya, 0);
+                hluma(yb, yh / 2);
+            }
         }
-    }
+        let (ytmp, utmp, vtmp) = (&*ytmp, &*utmp, &*vtmp);
+
+        // 2) Output rows: brightness vertically, mix two colour rows,
+        //    convert to RGB.
+        let rows = |dst: &mut [u32], first: usize| {
+            let mut luma = vec![0u8; dw];
+            for (k, row) in dst.chunks_exact_mut(dw).enumerate() {
+                let y = first + k;
+                if cubic {
+                    let (ridx, [w0, w1, w2, w3]) = cubic_taps(y, dh, yh);
+                    let r0 = &ytmp[ridx[0] * dw..][..dw];
+                    let r1 = &ytmp[ridx[1] * dw..][..dw];
+                    let r2 = &ytmp[ridx[2] * dw..][..dw];
+                    let r3 = &ytmp[ridx[3] * dw..][..dw];
+                    for x in 0..dw {
+                        let s = r0[x] as i32 * w0 + r1[x] as i32 * w1 + r2[x] as i32 * w2 + r3[x] as i32 * w3;
+                        luma[x] = ((s + (1 << 17)) >> 18).clamp(0, 255) as u8;
+                    }
+                } else {
+                    let (y0, y1, fy) = linear_taps(y, dh, yh);
+                    let (r0, r1) = (&yp[y0 * ys..], &yp[y1 * ys..]);
+                    for x in 0..dw {
+                        let (x0, x1, fx) = lcols[x];
+                        let top = r0[x0] as u32 * (256 - fx) + r0[x1] as u32 * fx;
+                        let bot = r1[x0] as u32 * (256 - fx) + r1[x1] as u32 * fx;
+                        luma[x] = ((top * (256 - fy) + bot * fy + 32768) >> 16) as u8;
+                    }
+                }
+                let (c0, c1, fy) = linear_taps(y, dh, ch);
+                let (fy, fy0) = (fy as i32, 256 - fy as i32);
+                let (ua, ub) = (&utmp[c0 * dw..][..dw], &utmp[c1 * dw..][..dw]);
+                let (va, vb) = (&vtmp[c0 * dw..][..dw], &vtmp[c1 * dw..][..dw]);
+                let row = &mut row[..dw];
+                for x in 0..dw {
+                    // x64 values, mixed x256: back to 0..255 with >> 14.
+                    let d = ((ua[x] as i32 * fy0 + ub[x] as i32 * fy + 8192) >> 14) - 128;
+                    let e = ((va[x] as i32 * fy0 + vb[x] as i32 * fy + 8192) >> 14) - 128;
+                    let c = (luma[x] as i32 - 16) * 298;
+                    let r = ((c + 409 * e + 128) >> 8).clamp(0, 255) as u32;
+                    let g = ((c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u32;
+                    let b = ((c + 516 * d + 128) >> 8).clamp(0, 255) as u32;
+                    row[x] = (r << 16) | (g << 8) | b;
+                }
+            }
+        };
+        let (top, bottom) = out.px.split_at_mut((dh / 2) * dw);
+        if two {
+            std::thread::scope(|sc| {
+                sc.spawn(|| rows(top, 0));
+                rows(bottom, dh / 2);
+            });
+        } else {
+            rows(top, 0);
+            rows(bottom, dh / 2);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -410,6 +536,8 @@ struct Live {
     /// Lost packets asked for again, and resent copies that arrived.
     nacks: u64,
     resent: u64,
+    /// Video payload bytes since the last stats line (for the bitrate).
+    bytes: u64,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
@@ -468,6 +596,7 @@ pub fn start(user: u64) {
         bad_pt_logged: false,
         nacks: 0,
         resent: 0,
+        bytes: 0,
     });
     std::thread::Builder::new()
         .name("video".into())
@@ -528,6 +657,7 @@ fn on_video(pkt: &VideoRtp<'_>, dave: &RwLock<Option<davey::DaveSession>>) {
     }
     let now = Instant::now();
     l.packets += 1;
+    l.bytes += body.len() as u64;
     l.resent += resent as u64;
     let frames = l.asm.push(seq, pkt.marker, body, now);
     let missing = l.asm.to_nack(now);
@@ -586,9 +716,11 @@ fn on_video(pkt: &VideoRtp<'_>, dave: &RwLock<Option<davey::DaveSession>>) {
     }
     if now.duration_since(l.last_log) > Duration::from_secs(10) {
         tracing::info!(
-            "video: {} packets, {} frames, {} lost, {} DAVE failures, asked again for {}, got {} back",
-            l.packets, l.frames, l.asm.lost_frames, l.dave_fail, l.nacks, l.resent
+            "video: {} packets, {} frames, {} lost, {} DAVE failures, asked again for {}, got {} back, {} kbit/s",
+            l.packets, l.frames, l.asm.lost_frames, l.dave_fail, l.nacks, l.resent,
+            l.bytes * 8 / now.duration_since(l.last_log).as_millis().max(1) as u64
         );
+        l.bytes = 0;
         l.last_log = now;
     }
 }
@@ -868,6 +1000,38 @@ mod tests {
         assert!(decoded_after_recovery >= 10, "should recover at the next keyframe");
         assert!(asm.lost_frames >= 1, "the damaged frame should be reported lost");
         assert!(last_luma_box > 200, "picture content survived");
+    }
+
+    /// The sharp scaler must keep up with 30-60 fps, even fullscreen.
+    /// A timing benchmark (other tests running at once skew it):
+    /// `cargo test --release render_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn render_speed() {
+        let (w, h) = (1280, 720);
+        let pic = Picture {
+            w,
+            h,
+            y: (0..w * h).map(|i| (i * 7 % 251) as u8).collect(),
+            u: vec![120; (w / 2) * (h / 2)],
+            v: vec![130; (w / 2) * (h / 2)],
+            ys: w,
+            uvs: w / 2,
+        };
+        let mut out = Rendered::default();
+        render(&pic, 1920, 1080, &mut out);
+        let t = Instant::now();
+        for _ in 0..10 {
+            render(&pic, 1920, 1080, &mut out);
+        }
+        let ms = t.elapsed().as_secs_f64() * 100.0;
+        let t = Instant::now();
+        for _ in 0..10 {
+            render_with(&pic, 1920, 1080, &mut out, false);
+        }
+        let plain = t.elapsed().as_secs_f64() * 100.0;
+        println!("720p -> 1080p: {ms:.1} ms per frame (bilinear only: {plain:.1} ms)");
+        assert!(ms < 25.0, "too slow for 30 fps: {ms:.1} ms");
     }
 
     #[test]

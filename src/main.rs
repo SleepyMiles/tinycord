@@ -6,6 +6,7 @@ mod chat;
 mod convert;
 mod gateway;
 mod golive;
+mod paint;
 mod state;
 mod rtp;
 mod store;

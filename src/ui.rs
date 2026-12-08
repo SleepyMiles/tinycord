@@ -5,6 +5,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::state::{self, state, Cmd, MicMode};
+use crate::paint;
 use crate::store;
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
@@ -84,6 +85,8 @@ struct Ui {
     ofont: HFONT,
     /// Small bold font for the "LIVE" tag.
     tagfont: HFONT,
+    /// Viewer control panel text (grayscale smoothing, for the painter).
+    vfont: HFONT,
     dpi: i32,
     rows: Vec<Row>,
     guild_cache: Vec<(u64, String)>,
@@ -184,6 +187,12 @@ unsafe fn get_text(h: HWND) -> String {
 }
 
 pub(crate) unsafe fn make_font(dpi: i32, pt: i32, weight: i32) -> HFONT {
+    make_font_q(dpi, pt, weight, CLEARTYPE_QUALITY as u32)
+}
+
+/// `make_font` with a chosen smoothing (the painter needs grayscale
+/// ANTIALIASED_QUALITY: ClearType's coloured edges can't be tinted).
+pub(crate) unsafe fn make_font_q(dpi: i32, pt: i32, weight: i32, quality: u32) -> HFONT {
     let face = wide("Segoe UI");
     CreateFontW(
         -(pt * dpi / 72),
@@ -197,7 +206,7 @@ pub(crate) unsafe fn make_font(dpi: i32, pt: i32, weight: i32) -> HFONT {
         DEFAULT_CHARSET as u32,
         OUT_DEFAULT_PRECIS as u32,
         CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
+        quality,
         (DEFAULT_PITCH | FF_DONTCARE) as u32,
         face.as_ptr(),
     )
@@ -296,8 +305,9 @@ pub fn run() {
                 c: [null_mut(); 24],
                 font: make_font(dpi, 9, FW_NORMAL as i32),
                 bold: make_font(dpi, 9, FW_BOLD as i32),
-                ofont: make_font(dpi, 11, FW_SEMIBOLD as i32),
-                tagfont: make_font(dpi, 7, FW_BOLD as i32),
+                ofont: make_font_q(dpi, 11, FW_SEMIBOLD as i32, ANTIALIASED_QUALITY as u32),
+                tagfont: make_font_q(dpi, 7, FW_BOLD as i32, ANTIALIASED_QUALITY as u32),
+                vfont: make_font_q(dpi, 9, FW_SEMIBOLD as i32, ANTIALIASED_QUALITY as u32),
                 dpi,
                 rows: Vec::new(),
                 guild_cache: Vec::new(),
@@ -343,7 +353,7 @@ pub fn run() {
             hinst,
             null(),
         );
-        SetLayeredWindowAttributes(overlay, 0, 210, LWA_ALPHA);
+        // Per-pixel alpha: drawn with UpdateLayeredWindow (see update_overlay).
         with_ui(|u| u.overlay = overlay);
 
         if state().keep_on_top {
@@ -1299,31 +1309,49 @@ unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
                 },
             );
             rc.left = x + d + sc(dpi, 6);
+            // Everything on the row is centred on its middle line: badges
+            // exactly, names by their capital letters.
+            let cy = (rc.top + rc.bottom) as f32 / 2.0;
+            let row_h = rc.bottom - rc.top;
+            let bh = sc(dpi, 14);
+            let bg_rgb = if selected { paint::Rgb(204, 228, 247) } else { paint::Rgb(255, 255, 255) };
             if row.live {
-                // Small red "LIVE" on the right.
-                let x = rc.right - sc(dpi, 6) - live_tag_w(hdc, dpi, tagfont);
-                draw_live_tag(hdc, x, (rc.top + rc.bottom) / 2, dpi, tagfont, LIVE_LIGHT_BG);
-                rc.right = x;
-                SelectObject(hdc, if row.talking { bold } else { font } as _);
-                SetTextColor(
-                    hdc,
-                    if row.talking {
-                        rgb(20, 150, 60)
-                    } else if row.dim {
-                        rgb(140, 140, 140)
-                    } else {
-                        rgb(30, 30, 30)
-                    },
-                );
+                // Red "LIVE" badge on the right.
+                let w = live_badge_w(tagfont, dpi);
+                let bx = rc.right - sc(dpi, 6) - w;
+                let mut cv = paint::Canvas::new(w, row_h);
+                cv.fill(bg_rgb);
+                live_badge(&mut cv, tagfont, paint::metrics(tagfont), 0, cy - rc.top as f32, bh, dpi);
+                cv.blit(hdc, bx, rc.top);
+                rc.right = bx - sc(dpi, 4);
             }
+            let name_font = if row.talking { bold } else { font };
+            SelectObject(hdc, name_font as _);
+            SetTextColor(
+                hdc,
+                if row.talking {
+                    rgb(20, 150, 60)
+                } else if row.dim {
+                    rgb(140, 140, 140)
+                } else {
+                    rgb(30, 30, 30)
+                },
+            );
+            let vb_w = viewer_badge_w(bh);
             if row.viewer {
-                // Name, cut short if needed, then the triangle right after it.
-                rc.right = (rc.left + text_w(hdc, &row.text)).min(rc.right - viewer_w(dpi));
+                // Name, cut short if needed, then the play badge right after it.
+                rc.right = (rc.left + text_w(hdc, &row.text)).min(rc.right - sc(dpi, 6) - vb_w);
             }
+            let fm = paint::metrics(name_font);
+            let top = paint::baseline_for(fm, cy) - fm.ascent;
+            let mut tr = RECT { left: rc.left, top, right: rc.right, bottom: top + fm.height };
             let t = wide(&row.text);
-            DrawTextW(hdc, t.as_ptr(), -1, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DrawTextW(hdc, t.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_TOP | DT_END_ELLIPSIS | DT_NOPREFIX);
             if row.viewer {
-                draw_viewer_mark(hdc, rc.right, (rc.top + rc.bottom) / 2, dpi, VIEWER_LIGHT_BG);
+                let mut cv = paint::Canvas::new(vb_w, row_h);
+                cv.fill(bg_rgb);
+                viewer_badge(&mut cv, 0, cy - rc.top as f32, bh);
+                cv.blit(hdc, rc.right + sc(dpi, 6), rc.top);
             }
         }
     }
@@ -1333,63 +1361,12 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
-/// Soft cyan "watching your stream" mark: on the dark overlay, and on the
-/// white member list.
-const VIEWER_DARK_BG: COLORREF = rgb(95, 190, 205);
-const VIEWER_LIGHT_BG: COLORREF = rgb(25, 140, 160);
-/// Red of the small "LIVE" tag.
-const LIVE_DARK_BG: COLORREF = rgb(255, 95, 95);
-const LIVE_LIGHT_BG: COLORREF = rgb(225, 50, 55);
-
 /// Width of `s` in the font selected into `hdc`.
 unsafe fn text_w(hdc: HDC, s: &str) -> i32 {
     let t: Vec<u16> = s.encode_utf16().collect();
     let mut sz = SIZE { cx: 0, cy: 0 };
     GetTextExtentPoint32W(hdc, t.as_ptr(), t.len() as i32, &mut sz);
     sz.cx
-}
-
-/// Width of the viewer mark (plus the gap before it).
-fn viewer_w(dpi: i32) -> i32 {
-    sc(dpi, 7) + sc(dpi, 6)
-}
-
-/// Draw a small "play" triangle (someone watching our stream). `x` is
-/// where the gap before it starts, `cy` the line's middle.
-unsafe fn draw_viewer_mark(hdc: HDC, x: i32, cy: i32, dpi: i32, color: COLORREF) {
-    let x = x + sc(dpi, 6);
-    let (w, h) = (sc(dpi, 7), sc(dpi, 8));
-    let pts = [
-        POINT { x, y: cy - h / 2 },
-        POINT { x: x + w, y: cy },
-        POINT { x, y: cy - h / 2 + h },
-    ];
-    let br = CreateSolidBrush(color);
-    let ob = SelectObject(hdc, br as _);
-    let op = SelectObject(hdc, GetStockObject(NULL_PEN));
-    Polygon(hdc, pts.as_ptr(), 3);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    DeleteObject(br as _);
-}
-
-/// Width of the small "LIVE" tag (plus the gap before it).
-unsafe fn live_tag_w(hdc: HDC, dpi: i32, tagfont: HFONT) -> i32 {
-    let prev = SelectObject(hdc, tagfont as _);
-    let w = text_w(hdc, "LIVE");
-    SelectObject(hdc, prev);
-    w + sc(dpi, 7)
-}
-
-/// Draw the small red "LIVE" text; `x` is where the gap before it starts.
-unsafe fn draw_live_tag(hdc: HDC, x: i32, cy: i32, dpi: i32, tagfont: HFONT, color: COLORREF) {
-    let prev = SelectObject(hdc, tagfont as _);
-    SetTextColor(hdc, color);
-    let x = x + sc(dpi, 7);
-    let mut r = RECT { left: x, top: cy - sc(dpi, 10), right: x + text_w(hdc, "LIVE") + 1, bottom: cy + sc(dpi, 10) };
-    let t = wide("LIVE");
-    DrawTextW(hdc, t.as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    SelectObject(hdc, prev);
 }
 
 const SENS_MIN_DB: f32 = -80.0;
@@ -1554,6 +1531,8 @@ impl Default for ViewUi {
 }
 
 const VIEW_TIMER: usize = 1;
+/// WM_MOUSELEAVE (sent after TrackMouseEvent with TME_LEAVE).
+const WM_MOUSE_LEFT: u32 = 0x02A3;
 
 /// Called from the video thread when a new picture is ready.
 fn view_repaint() {
@@ -1675,24 +1654,29 @@ struct Bar {
     full: RECT,
 }
 
+/// A compact panel floating over the bottom middle of the picture (like
+/// Discord's player), not a full-width strip.
 fn bar_layout(dpi: i32, cw: i32, ch: i32) -> Bar {
-    let h = sc(dpi, 38);
-    let top = ch - h;
-    let pad = sc(dpi, 8);
-    let by = top + sc(dpi, 6);
-    let bb = ch - sc(dpi, 6);
-    let pin = RECT { left: pad, top: by, right: pad + sc(dpi, 76), bottom: bb };
-    let full = RECT { left: cw - pad - sc(dpi, 96), top: by, right: cw - pad, bottom: bb };
-    let label = RECT { left: pin.right + sc(dpi, 14), top, right: pin.right + sc(dpi, 70), bottom: ch };
-    let value = RECT { left: full.left - sc(dpi, 58), top, right: full.left - sc(dpi, 10), bottom: ch };
+    let h = sc(dpi, 40);
+    let margin = sc(dpi, 12);
+    let w = (cw - 2 * margin).min(sc(dpi, 520)).max(sc(dpi, 300));
+    let left = (cw - w) / 2;
+    let top = ch - margin - h;
+    let (right, bottom) = (left + w, top + h);
+    let pad = sc(dpi, 6);
+    let (by, bb) = (top + pad, bottom - pad);
+    let pin = RECT { left: left + pad, top: by, right: left + pad + sc(dpi, 70), bottom: bb };
+    let full = RECT { left: right - pad - sc(dpi, 92), top: by, right: right - pad, bottom: bb };
+    let label = RECT { left: pin.right + sc(dpi, 12), top, right: pin.right + sc(dpi, 66), bottom };
+    let value = RECT { left: full.left - sc(dpi, 54), top, right: full.left - sc(dpi, 10), bottom };
     let mid = top + h / 2;
     let track = RECT {
-        left: label.right + sc(dpi, 4),
-        top: mid - sc(dpi, 3),
-        right: (value.left - sc(dpi, 10)).max(label.right + sc(dpi, 44)),
-        bottom: mid + sc(dpi, 3),
+        left: label.right + sc(dpi, 2),
+        top: mid - sc(dpi, 2),
+        right: (value.left - sc(dpi, 10)).max(label.right + sc(dpi, 40)),
+        bottom: mid + sc(dpi, 2),
     };
-    Bar { bar: RECT { left: 0, top, right: cw, bottom: ch }, pin, label, track, value, full }
+    Bar { bar: RECT { left, top, right, bottom }, pin, label, track, value, full }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool {
@@ -1734,53 +1718,55 @@ unsafe fn bar_click(hwnd: HWND, x: i32, y: i32) -> bool {
     true
 }
 
-unsafe fn paint_bar(hdc: HDC, b: &Bar, dpi: i32) {
-    let fill = |r: &RECT, c: COLORREF| {
-        let br = CreateSolidBrush(c);
-        FillRect(hdc, r, br);
-        DeleteObject(br as _);
+/// Paint the control panel see-through over what's under it: `under(x, y)`
+/// gives the picture's colour at a client pixel.
+unsafe fn paint_bar(hdc: HDC, b: &Bar, dpi: i32, under: impl Fn(i32, i32) -> u32) {
+    let (bw, bh) = (b.bar.right - b.bar.left, b.bar.bottom - b.bar.top);
+    let mut c = paint::Canvas::new(bw, bh);
+    for y in 0..bh {
+        for x in 0..bw {
+            let p = under(b.bar.left + x, b.bar.top + y);
+            c.px[(y * bw + x) as usize] = [p as u8, (p >> 8) as u8, (p >> 16) as u8, 255];
+        }
+    }
+    let (ox, oy) = (b.bar.left as f32, b.bar.top as f32);
+    let rel = |r: &RECT| (r.left as f32 - ox, r.top as f32 - oy, r.right as f32 - ox, r.bottom as f32 - oy);
+    c.round_rect(0.0, 0.0, bw as f32, bh as f32, sc(dpi, 12) as f32, paint::Rgb(18, 19, 22), 0.78);
+    let font = with_ui(|u| u.vfont).unwrap_or(null_mut());
+    let m = paint::metrics(font);
+    let accent = paint::Rgb(88, 101, 242);
+    let grey = paint::Rgb(64, 66, 73);
+    let button = |c: &mut paint::Canvas, r: &RECT, col: paint::Rgb, text: &str| {
+        let (x0, y0, x1, y1) = rel(r);
+        c.round_rect(x0, y0, x1, y1, sc(dpi, 7) as f32, col, 1.0);
+        let tw = paint::text_width(font, text);
+        let x = (x0 + x1) as i32 / 2 - tw / 2;
+        c.text(font, text, x, paint::baseline_for(m, (y0 + y1) / 2.0), tw + 2, paint::Rgb(255, 255, 255), 1.0);
     };
-    let button = |r: &RECT, c: COLORREF, text: &str| {
-        let br = CreateSolidBrush(c);
-        let ob = SelectObject(hdc, br as _);
-        let op = SelectObject(hdc, GetStockObject(NULL_PEN));
-        RoundRect(hdc, r.left, r.top, r.right + 1, r.bottom + 1, sc(dpi, 8), sc(dpi, 8));
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(br as _);
-        let mut rr = *r;
-        let t = wide(text);
-        SetTextColor(hdc, rgb(255, 255, 255));
-        DrawTextW(hdc, t.as_ptr(), -1, &mut rr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-    };
-    let accent = rgb(88, 101, 242);
-    let grey = rgb(64, 66, 73);
-    fill(&b.bar, rgb(30, 31, 34));
-    let font = with_ui(|u| u.bold).unwrap_or(null_mut());
-    SelectObject(hdc, font as _);
-    SetBkMode(hdc, TRANSPARENT as i32);
     let pinned = is_pinned();
-    button(&b.pin, if pinned { accent } else { grey }, if pinned { "Pinned" } else { "Pin" });
-    button(&b.full, grey, if is_fullscreen() { "Exit full" } else { "Fullscreen" });
+    button(&mut c, &b.pin, if pinned { accent } else { grey }, if pinned { "Pinned" } else { "Pin" });
+    button(&mut c, &b.full, grey, if is_fullscreen() { "Exit full" } else { "Fullscreen" });
 
-    SetTextColor(hdc, rgb(200, 200, 205));
-    let mut lr = b.label;
-    let t = wide("Volume");
-    DrawTextW(hdc, t.as_ptr(), -1, &mut lr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    let cy = bh as f32 / 2.0;
+    let soft = paint::Rgb(200, 200, 205);
+    let (lx, ..) = rel(&b.label);
+    c.text(font, "Volume", lx as i32, paint::baseline_for(m, cy), b.label.right - b.label.left, soft, 1.0);
     let vol = stream_volume();
-    let mut vr = b.value;
-    let t = wide(&if vol == 0.0 { "Muted".to_string() } else { format!("{:.0}%", vol * 100.0) });
-    DrawTextW(hdc, t.as_ptr(), -1, &mut vr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+    let value = if vol == 0.0 { "Muted".to_string() } else { format!("{:.0}%", vol * 100.0) };
+    let (_, _, vx1, _) = rel(&b.value);
+    let vw = paint::text_width(font, &value);
+    c.text(font, &value, vx1 as i32 - vw, paint::baseline_for(m, cy), vw + 2, soft, 1.0);
 
-    let tr = b.track;
-    fill(&tr, rgb(78, 80, 88));
-    let x = tr.left + ((tr.right - tr.left) as f32 * vol / 2.0) as i32;
-    fill(&RECT { left: tr.left, top: tr.top, right: x, bottom: tr.bottom }, accent);
+    let (tx0, ty0, tx1, ty1) = rel(&b.track);
+    let r = (ty1 - ty0) / 2.0;
+    c.round_rect(tx0, ty0, tx1, ty1, r, paint::Rgb(78, 80, 88), 1.0);
+    let x = tx0 + (tx1 - tx0) * (vol / 2.0).clamp(0.0, 1.0);
+    c.round_rect(tx0, ty0, x.max(tx0 + 2.0 * r), ty1, r, accent, 1.0);
     // Mark at 100%.
-    let mid = (tr.left + tr.right) / 2;
-    fill(&RECT { left: mid, top: tr.top - sc(dpi, 3), right: mid + 1, bottom: tr.bottom + sc(dpi, 3) }, rgb(140, 140, 150));
-    let hw = sc(dpi, 4);
-    fill(&RECT { left: x - hw, top: tr.top - sc(dpi, 6), right: x + hw, bottom: tr.bottom + sc(dpi, 6) }, rgb(255, 255, 255));
+    let mid = ((tx0 + tx1) / 2.0).round();
+    c.round_rect(mid, ty0 - sc(dpi, 4) as f32, mid + 1.0, ty1 + sc(dpi, 4) as f32, 0.0, paint::Rgb(150, 150, 158), 1.0);
+    c.circle(x, (ty0 + ty1) / 2.0, sc(dpi, 7) as f32, paint::Rgb(255, 255, 255), 1.0);
+    c.blit(hdc, b.bar.left, b.bar.top);
 }
 
 unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1798,7 +1784,7 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ERASEBKGND => 1,
         WM_TIMER => {
-            // Hide the bar after 2.5 s without mouse movement (not while
+            // Hide the bar after 1.5 s without mouse movement (not while
             // the mouse is on it, dragging, or there's no picture yet).
             let has_pic = !crate::video::rendered().lock().px.is_empty();
             let mut pt = POINT { x: 0, y: 0 };
@@ -1807,7 +1793,7 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let over_bar = inside(&view_bar(hwnd).bar, pt.x, pt.y);
             let hide = VIEW_UI.with(|v| {
                 let v = v.borrow();
-                v.bar && has_pic && !v.dragging && !over_bar && v.last_move.elapsed().as_millis() > 2500
+                v.bar && has_pic && !v.dragging && !over_bar && v.last_move.elapsed().as_millis() > 1500
             });
             if hide {
                 VIEW_UI.with(|v| v.borrow_mut().bar = false);
@@ -1815,8 +1801,30 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             0
         }
+        WM_MOUSE_LEFT => {
+            // The mouse left the window: get the panel out of the way now.
+            let hide = VIEW_UI.with(|v| {
+                let mut v = v.borrow_mut();
+                let hide = v.bar && !v.dragging && !crate::video::rendered().lock().px.is_empty();
+                if hide {
+                    v.bar = false;
+                }
+                hide
+            });
+            if hide {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_MOUSEMOVE => {
             let (x, _) = xy(lp);
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut tme);
             let (was, dragging) = VIEW_UI.with(|v| {
                 let mut v = v.borrow_mut();
                 v.last_move = std::time::Instant::now();
@@ -1921,7 +1929,9 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let show_bar = VIEW_UI.with(|v| v.borrow().bar);
             let bar = bar_layout(dpi, rc.right, rc.bottom);
             if show_bar {
-                // Keep the picture from drawing under the bar (no flicker).
+                // The panel is painted over the picture right after it
+                // (see-through); keep the picture out of its box here so
+                // it doesn't flicker.
                 ExcludeClipRect(hdc, bar.bar.left, bar.bar.top, bar.bar.right, bar.bar.bottom);
             }
             let black = GetStockObject(BLACK_BRUSH) as HBRUSH;
@@ -1966,6 +1976,21 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             } else {
                 FillRect(hdc, &rc, black);
             }
+            if show_bar {
+                SelectClipRgn(hdc, null_mut());
+                let (pw, ph) = (pic.w as i32, pic.h as i32);
+                let x0 = ((rc.right - pw) / 2).max(0);
+                let y0 = ((rc.bottom - ph) / 2).max(0);
+                let px = &pic.px;
+                paint_bar(hdc, &bar, dpi, |x, y| {
+                    let (u, v) = (x - x0, y - y0);
+                    if u >= 0 && v >= 0 && u < pw && v < ph {
+                        px[(v * pw + u) as usize]
+                    } else {
+                        0
+                    }
+                });
+            }
             drop(pic);
             if !status.is_empty() {
                 let font = with_ui(|u| u.ofont).unwrap_or(null_mut());
@@ -1975,10 +2000,6 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let mut tr = RECT { left: sc(dpi, 12), top: sc(dpi, 10), right: rc.right - sc(dpi, 12), bottom: bar.bar.top };
                 let t = wide(&status);
                 DrawTextW(hdc, t.as_ptr(), -1, &mut tr, DT_WORDBREAK | DT_NOPREFIX);
-            }
-            if show_bar {
-                SelectClipRgn(hdc, null_mut());
-                paint_bar(hdc, &bar, dpi);
             }
             EndPaint(hwnd, &ps);
             0
@@ -2003,11 +2024,11 @@ struct OvLine {
     text: String,
     talking: bool,
     dim: bool,
-    /// Our own line while we're live: red "LIVE" tag after the name.
+    /// Streaming (us or a friend): red "LIVE" badge after the name.
     live: bool,
-    /// Watching our stream: small soft cyan triangle after the name.
+    /// Watching our stream: soft cyan "play" badge after the name.
     viewer: bool,
-    /// After the LIVE tag: "+2" = viewers who aren't in this channel.
+    /// After our LIVE badge: "+2" = viewers who aren't in this channel.
     extra: String,
 }
 
@@ -2024,35 +2045,128 @@ fn overlay_lines() -> Vec<OvLine> {
     members
         .into_iter()
         .map(|(uid, name, vs)| {
-            let live = uid == s.me && s.live.is_some();
+            let me_live = uid == s.me && s.live.is_some();
             OvLine {
                 text: name,
                 talking: s.is_speaking(uid),
                 dim: vs.mute || vs.deaf,
-                live,
+                live: me_live || vs.streaming,
                 viewer: viewers.contains(&uid),
-                extra: if live && elsewhere > 0 { format!("+{elsewhere}") } else { String::new() },
+                extra: if me_live && elsewhere > 0 { format!("+{elsewhere}") } else { String::new() },
             }
         })
-        // Speakers-only still keeps our own line while live, so the LIVE
-        // tag doesn't vanish.
+        // Speakers-only still keeps live people, so the LIVE badge doesn't
+        // vanish.
         .filter(|l| l.talking || l.live || !s.overlay_speakers_only)
         .collect()
 }
 
-/// Width of what comes after the name on an overlay line.
-unsafe fn ov_suffix_w(hdc: HDC, l: &OvLine, dpi: i32, tagfont: HFONT) -> i32 {
-    let mut w = 0;
-    if l.viewer {
-        w += viewer_w(dpi);
-    }
-    if l.live {
-        w += live_tag_w(hdc, dpi, tagfont);
-        if !l.extra.is_empty() {
-            w += sc(dpi, 5) + text_w(hdc, &l.extra);
+// Badge colours (shared by the overlay and the member list).
+const LIVE_RED: paint::Rgb = paint::Rgb(237, 66, 69);
+const VIEWER_CYAN: paint::Rgb = paint::Rgb(46, 150, 172);
+const WHITE: paint::Rgb = paint::Rgb(255, 255, 255);
+
+/// Width of the red "LIVE" badge in `font`.
+unsafe fn live_badge_w(font: HFONT, dpi: i32) -> i32 {
+    paint::text_width(font, "LIVE") + sc(dpi, 10)
+}
+
+/// Width of the "play" badge for a badge `h` pixels tall.
+fn viewer_badge_w(h: i32) -> i32 {
+    (h as f32 * 1.4).round() as i32
+}
+
+/// Red "LIVE" badge with its left edge at `x`, centred on the line `cy`.
+unsafe fn live_badge(c: &mut paint::Canvas, font: HFONT, m: paint::Metrics, x: i32, cy: f32, h: i32, dpi: i32) {
+    let w = live_badge_w(font, dpi);
+    let y0 = (cy - h as f32 / 2.0).round();
+    c.round_rect(x as f32, y0, (x + w) as f32, y0 + h as f32, h as f32 * 0.32, LIVE_RED, 1.0);
+    let tw = paint::text_width(font, "LIVE");
+    let baseline = paint::baseline_for(m, y0 + h as f32 / 2.0);
+    c.text(font, "LIVE", x + (w - tw) / 2, baseline, tw + 2, WHITE, 1.0);
+}
+
+/// Soft cyan rounded badge with a white "play" triangle, like a video
+/// player's play button.
+fn viewer_badge(c: &mut paint::Canvas, x: i32, cy: f32, h: i32) {
+    let w = viewer_badge_w(h) as f32;
+    let (x, h) = (x as f32, h as f32);
+    let y0 = (cy - h / 2.0).round();
+    c.round_rect(x, y0, x + w, y0 + h, h * 0.32, VIEWER_CYAN, 1.0);
+    let th = h * 0.52;
+    let tw = th * 0.9;
+    // Optical centre: a triangle looks centred a little right of its box.
+    let mx = x + w / 2.0 + tw * 0.1;
+    let my = y0 + h / 2.0;
+    c.triangle([(mx - tw / 2.0, my - th / 2.0), (mx + tw / 2.0, my), (mx - tw / 2.0, my + th / 2.0)], WHITE, 1.0);
+}
+
+/// Lay out and paint the overlay: one see-through rounded pill per person
+/// (like Discord's in-game overlay), nothing between them. `right` lines
+/// the pills up on the right edge (overlay in a right-hand corner).
+unsafe fn render_overlay(lines: &[OvLine], dpi: i32, font: HFONT, badge_font: HFONT, right: bool) -> paint::Canvas {
+    let h = sc(dpi, 24);
+    let gap = sc(dpi, 4);
+    let (pad_l, pad_r, sp) = (sc(dpi, 9), sc(dpi, 10), sc(dpi, 7));
+    let dot = sc(dpi, 8);
+    let bh = sc(dpi, 15);
+    let max_name = sc(dpi, 220);
+    let fm = paint::metrics(font);
+    let bm = paint::metrics(badge_font);
+    let live_w = live_badge_w(badge_font, dpi);
+    let layout: Vec<(i32, i32)> = lines
+        .iter()
+        .map(|l| {
+            let name_w = paint::text_width(font, &l.text).min(max_name);
+            let mut w = pad_l + dot + sp + name_w;
+            if l.viewer {
+                w += sp + viewer_badge_w(bh);
+            }
+            if l.live {
+                w += sp + live_w;
+                if !l.extra.is_empty() {
+                    w += sc(dpi, 5) + paint::text_width(badge_font, &l.extra);
+                }
+            }
+            (name_w, w + pad_r)
+        })
+        .collect();
+    let width = layout.iter().map(|x| x.1).max().unwrap_or(1);
+    let n = lines.len() as i32;
+    let mut c = paint::Canvas::new(width, n * h + (n - 1).max(0) * gap);
+    for (i, (l, (name_w, pill_w))) in lines.iter().zip(layout).enumerate() {
+        let y0 = i as i32 * (h + gap);
+        let x0 = if right { width - pill_w } else { 0 };
+        c.round_rect(x0 as f32, y0 as f32, (x0 + pill_w) as f32, (y0 + h) as f32, h as f32 / 2.0, paint::Rgb(18, 19, 22), 0.72);
+        let cy = y0 as f32 + h as f32 / 2.0;
+        let dot_c = if l.talking { paint::Rgb(60, 235, 110) } else { paint::Rgb(112, 112, 120) };
+        c.circle((x0 + pad_l) as f32 + dot as f32 / 2.0, cy, dot as f32 / 2.0, dot_c, 1.0);
+        let name_c = if l.talking {
+            paint::Rgb(110, 255, 150)
+        } else if l.dim {
+            paint::Rgb(150, 150, 156)
+        } else {
+            paint::Rgb(235, 235, 240)
+        };
+        let mut x = x0 + pad_l + dot + sp;
+        c.text(font, &l.text, x, paint::baseline_for(fm, cy), name_w, name_c, 1.0);
+        x += name_w;
+        if l.viewer {
+            x += sp;
+            viewer_badge(&mut c, x, cy, bh);
+            x += viewer_badge_w(bh);
+        }
+        if l.live {
+            x += sp;
+            live_badge(&mut c, badge_font, bm, x, cy, bh, dpi);
+            x += live_w;
+            if !l.extra.is_empty() {
+                x += sc(dpi, 5);
+                c.text(badge_font, &l.extra, x, paint::baseline_for(bm, cy), sc(dpi, 60), paint::Rgb(190, 190, 196), 1.0);
+            }
         }
     }
-    w
+    c
 }
 
 unsafe fn update_overlay() {
@@ -2070,23 +2184,12 @@ unsafe fn update_overlay() {
         ShowWindow(ov, SW_HIDE);
         return;
     }
-    // Measure the longest name.
-    let hdc = GetDC(ov);
-    let prev = SelectObject(hdc, ofont as _);
-    let mut w = 0;
-    for l in &lines {
-        w = w.max(text_w(hdc, &l.text) + ov_suffix_w(hdc, l, dpi, tagfont));
-    }
-    SelectObject(hdc, prev);
-    ReleaseDC(ov, hdc);
-
-    let line_h = sc(dpi, 22);
-    let width = w + sc(dpi, 34);
-    let height = line_h * lines.len() as i32 + sc(dpi, 8);
+    let corner = state().overlay;
+    let canvas = render_overlay(&lines, dpi, ofont, tagfont, matches!(corner, 2 | 4));
+    let (width, height) = (canvas.w, canvas.h);
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let sh = GetSystemMetrics(SM_CYSCREEN);
     let m = sc(dpi, 12);
-    let corner = state().overlay;
     let (x, y) = match corner {
         1 => (m, m),
         2 => (sw - width - m, m),
@@ -2094,81 +2197,16 @@ unsafe fn update_overlay() {
         4 => (sw - width - m, sh - height - m),
         _ => (m, (sh - height) / 2),
     };
-    SetWindowPos(ov, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(ov, null(), 0);
+    canvas.show_layered(ov, x, y);
+    SetWindowPos(ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        // Drawn with UpdateLayeredWindow (per-pixel alpha), not WM_PAINT.
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rc);
-            // Draw off-screen, then copy once (no flicker).
-            let mem = CreateCompatibleDC(hdc);
-            let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-            let old_bmp = SelectObject(mem, bmp as _);
-            let bg = CreateSolidBrush(rgb(18, 18, 22));
-            FillRect(mem, &rc, bg);
-            DeleteObject(bg as _);
-            if let Some((lines, ofont, tagfont, dpi)) =
-                with_ui(|u| (u.overlay_lines.clone(), u.ofont, u.tagfont, u.dpi))
-            {
-                SelectObject(mem, ofont as _);
-                SetBkMode(mem, TRANSPARENT as i32);
-                let line_h = sc(dpi, 22);
-                let d = sc(dpi, 9);
-                for (i, l) in lines.iter().enumerate() {
-                    let top = sc(dpi, 4) + line_h * i as i32;
-                    let x = sc(dpi, 8);
-                    let y = top + (line_h - d) / 2;
-                    let dot = CreateSolidBrush(if l.talking { rgb(60, 235, 110) } else { rgb(90, 90, 96) });
-                    let ob = SelectObject(mem, dot as _);
-                    let op = SelectObject(mem, GetStockObject(NULL_PEN));
-                    Ellipse(mem, x, y, x + d + 1, y + d + 1);
-                    SelectObject(mem, ob);
-                    SelectObject(mem, op);
-                    DeleteObject(dot as _);
-                    SetTextColor(
-                        mem,
-                        if l.talking {
-                            rgb(110, 255, 150)
-                        } else if l.dim {
-                            rgb(130, 130, 136)
-                        } else {
-                            rgb(215, 215, 220)
-                        },
-                    );
-                    // Name, cut short if needed so the triangle / LIVE tag fit.
-                    let left = x + d + sc(dpi, 8);
-                    let right = rc.right - sc(dpi, 4) - ov_suffix_w(mem, l, dpi, tagfont);
-                    let name_right = (left + text_w(mem, &l.text)).min(right);
-                    let mut r = RECT { left, top, right: name_right, bottom: top + line_h };
-                    let t = wide(&l.text);
-                    DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-                    let cy = top + line_h / 2;
-                    let mut cx = name_right;
-                    if l.viewer {
-                        draw_viewer_mark(mem, cx, cy, dpi, VIEWER_DARK_BG);
-                        cx += viewer_w(dpi);
-                    }
-                    if l.live {
-                        draw_live_tag(mem, cx, cy, dpi, tagfont, LIVE_DARK_BG);
-                        cx += live_tag_w(mem, dpi, tagfont);
-                        if !l.extra.is_empty() {
-                            SetTextColor(mem, rgb(170, 170, 176));
-                            let mut r = RECT { left: cx + sc(dpi, 5), top, right: rc.right, bottom: top + line_h };
-                            let t = wide(&l.extra);
-                            DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-                        }
-                    }
-                }
-            }
-            BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old_bmp);
-            DeleteObject(bmp as _);
-            DeleteDC(mem);
+            BeginPaint(hwnd, &mut ps);
             EndPaint(hwnd, &ps);
             0
         }
@@ -2177,3 +2215,100 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
 }
 
+
+#[cfg(test)]
+mod overlay_preview {
+    use super::*;
+
+    /// Write premultiplied BGRA over a background as a 24-bit BMP.
+    fn save_bmp(path: &str, w: i32, h: i32, px: &[[u8; 3]]) {
+        let row = ((w * 3 + 3) / 4 * 4) as usize;
+        let size = 54 + row * h as usize;
+        let mut f = Vec::with_capacity(size);
+        f.extend_from_slice(b"BM");
+        f.extend_from_slice(&(size as u32).to_le_bytes());
+        f.extend_from_slice(&[0; 4]);
+        f.extend_from_slice(&54u32.to_le_bytes());
+        f.extend_from_slice(&40u32.to_le_bytes());
+        f.extend_from_slice(&w.to_le_bytes());
+        f.extend_from_slice(&h.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&24u16.to_le_bytes());
+        f.extend_from_slice(&[0; 24]);
+        for y in (0..h).rev() {
+            let start = f.len();
+            for x in 0..w {
+                f.extend_from_slice(&px[(y * w + x) as usize]);
+            }
+            f.resize(start + row, 0);
+        }
+        std::fs::write(path, f).unwrap();
+    }
+
+    /// The overlay drawn over a busy "game" background, and the list
+    /// badges on white. Set TINYCORD_PREVIEW to a folder to save BMPs.
+    #[test]
+    fn overlay_and_badges() {
+        unsafe {
+            let dpi = 120;
+            let font = make_font_q(dpi, 11, FW_SEMIBOLD as i32, ANTIALIASED_QUALITY as u32);
+            let tag = make_font_q(dpi, 7, FW_BOLD as i32, ANTIALIASED_QUALITY as u32);
+            let line = |t: &str, talking, dim, live, viewer, extra: &str| OvLine {
+                text: t.into(),
+                talking,
+                dim,
+                live,
+                viewer,
+                extra: extra.into(),
+            };
+            let lines = vec![
+                line("Miles", false, false, true, false, "+2"),
+                line("FREDDYTINO", true, false, true, true, ""),
+                line("มหาหมาเห่า", false, true, false, true, ""),
+            ];
+            let c = render_overlay(&lines, dpi, font, tag, false);
+            assert!(c.w > 100 && c.h > 3 * sc(dpi, 24));
+            // Between two pills (the gap) everything is see-through.
+            let gap_y = sc(dpi, 24) + 1;
+            assert!((0..c.w).all(|x| c.px[(gap_y * c.w + x) as usize][3] == 0), "gap must be transparent");
+            // Past the end of the shortest pill too.
+            assert_eq!(c.px[(sc(dpi, 24) * 2 + sc(dpi, 8) + 12) as usize * c.w as usize + (c.w - 2) as usize][3], 0);
+
+            let Ok(dir) = std::env::var("TINYCORD_PREVIEW") else { return };
+            // Composite over a stripy, colourful "game".
+            let (w, h) = (c.w + 40, c.h + 40);
+            let mut out = vec![[0u8; 3]; (w * h) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let g = if (x / 12 + y / 12) % 2 == 0 { [60, 170, 230] } else { [200, 120, 60] };
+                    let mut p = [g[0] as f32, g[1] as f32, g[2] as f32];
+                    let (cx, cy) = (x - 20, y - 20);
+                    if cx >= 0 && cy >= 0 && cx < c.w && cy < c.h {
+                        let s = c.px[(cy * c.w + cx) as usize];
+                        let a = s[3] as f32 / 255.0;
+                        for k in 0..3 {
+                            p[k] = s[k] as f32 + p[k] * (1.0 - a);
+                        }
+                    }
+                    out[(y * w + x) as usize] = [p[0] as u8, p[1] as u8, p[2] as u8];
+                }
+            }
+            save_bmp(&format!("{dir}/overlay.bmp"), w, h, &out);
+
+            // List row: name + play badge, LIVE badge on the right, on white.
+            let row_h = sc(dpi, 20);
+            let mut cv = paint::Canvas::new(sc(dpi, 220), row_h);
+            cv.fill(paint::Rgb(255, 255, 255));
+            let cy = row_h as f32 / 2.0;
+            let list_font = make_font_q(dpi, 9, FW_NORMAL as i32, ANTIALIASED_QUALITY as u32);
+            let fm = paint::metrics(list_font);
+            let nw = cv.text(list_font, "FREDDYTINO", 4, paint::baseline_for(fm, cy), 200, paint::Rgb(30, 30, 30), 1.0);
+            viewer_badge(&mut cv, 4 + nw + sc(dpi, 6), cy, sc(dpi, 14));
+            let lw = live_badge_w(tag, dpi);
+            let lx = cv.w - lw - 4;
+            live_badge(&mut cv, tag, paint::metrics(tag), lx, cy, sc(dpi, 14), dpi);
+            let px: Vec<[u8; 3]> = cv.px.iter().map(|p| [p[0], p[1], p[2]]).collect();
+            save_bmp(&format!("{dir}/list_row.bmp"), cv.w, cv.h, &px);
+        }
+    }
+}
