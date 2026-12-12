@@ -106,6 +106,39 @@ impl Canvas {
         });
     }
 
+    /// A straight line `w` wide with round ends.
+    pub fn line(&mut self, a: (f32, f32), b: (f32, f32), w: f32, c: Rgb, alpha: f32) {
+        let pad = w + 1.0;
+        let (x0, x1) = (a.0.min(b.0) - pad, a.0.max(b.0) + pad);
+        let (y0, y1) = (a.1.min(b.1) - pad, a.1.max(b.1) + pad);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len2 = (dx * dx + dy * dy).max(1e-6);
+        self.shade(x0, y0, x1, y1, c, alpha, |x, y| {
+            let t = (((x - a.0) * dx + (y - a.1) * dy) / len2).clamp(0.0, 1.0);
+            let (px, py) = (a.0 + t * dx - x, a.1 + t * dy - y);
+            let d = (px * px + py * py).sqrt() - w / 2.0;
+            (0.5 - d).clamp(0.0, 1.0)
+        });
+    }
+
+    /// Half a ring (radius `r`, `w` wide): the top half if `top`, else the
+    /// bottom half, with round ends.
+    pub fn half_ring(&mut self, cx: f32, cy: f32, r: f32, w: f32, top: bool, c: Rgb, alpha: f32) {
+        let pad = r + w + 1.0;
+        self.shade(cx - pad, cy - pad, cx + pad, cy + pad, c, alpha, |x, y| {
+            let (dx, dy) = (x - cx, y - cy);
+            let inside_half = if top { dy <= 0.0 } else { dy >= 0.0 };
+            let d = if inside_half {
+                ((dx * dx + dy * dy).sqrt() - r).abs() - w / 2.0
+            } else {
+                // Past the ends: distance to the nearer end (round caps).
+                let ex = if dx < 0.0 { cx - r } else { cx + r };
+                ((x - ex).powi(2) + dy * dy).sqrt() - w / 2.0
+            };
+            (0.5 - d).clamp(0.0, 1.0)
+        });
+    }
+
     /// A picture (straight RGBA) scaled into a soft-edged circle of radius
     /// `r` centred at (cx, cy).
     pub fn image_circle(&mut self, pic: &crate::avatar::Pic, cx: f32, cy: f32, r: f32) {
@@ -149,6 +182,13 @@ impl Canvas {
                 self.blend(x, y, col, c[3] * cov);
             }
         }
+    }
+
+    /// `text`, with a soft dark shadow under it (readable over anything).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn text_shadowed(&mut self, font: HFONT, s: &str, x: i32, baseline: i32, max_w: i32, c: Rgb, shadow: i32) -> i32 {
+        self.text(font, s, x + shadow, baseline + shadow, max_w, Rgb(0, 0, 0), 0.55);
+        self.text(font, s, x, baseline, max_w, c, 1.0)
     }
 
     /// Draw `s` in `font` with its baseline at `baseline`, starting at `x`,

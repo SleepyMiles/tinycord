@@ -280,7 +280,7 @@ fn cell() -> &'static Mutex<State> {
             mode: MicMode::Voice,
             ptt_key: 0,
             capturing_key: false,
-            overlay: 2,
+            overlay: 1, // top-left: out of the way in most games
             presence: "online",
             overlay_xy: None,
             overlay_clear: 45,

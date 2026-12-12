@@ -52,13 +52,13 @@ const TIMER_REFRESH: usize = 1;
 const TIMER_TOPMOST: usize = 2;
 
 const OVERLAY_NAMES: [&str; 7] = [
-    "Overlay: off",
-    "Overlay: top-left",
-    "Overlay: top-right",
-    "Overlay: bottom-left",
-    "Overlay: bottom-right",
-    "Overlay: left-middle",
-    "Overlay: custom spot",
+    "Off",
+    "Top-left",
+    "Top-right",
+    "Bottom-left",
+    "Bottom-right",
+    "Left-middle",
+    "Custom spot (Move)",
 ];
 
 #[derive(Clone, PartialEq)]
@@ -79,6 +79,8 @@ struct Row {
     live: bool,
     /// Watching our stream: small soft cyan triangle after the name.
     viewer: bool,
+    /// 0 = nothing, 1 = muted, 2 = deafened (red mark after the name).
+    voice_icon: u8,
 }
 
 struct Ui {
@@ -358,7 +360,7 @@ pub fn run() {
         });
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut r = RECT { left: 0, top: 0, right: sc(dpi, 280), bottom: sc(dpi, 560) };
+        let mut r = RECT { left: 0, top: 0, right: sc(dpi, 280), bottom: sc(dpi, 628) };
         AdjustWindowRect(&mut r, style, 0);
         let title = wide("tinycord");
         let hwnd = CreateWindowExW(
@@ -495,23 +497,38 @@ unsafe fn create_controls(hwnd: HWND) {
     c[6] = b("Mute", BS_AUTOCHECKBOX | BS_PUSHLIKE, 74, 264, 64, 26, ID_MUTE);
     c[7] = b("Deafen", BS_AUTOCHECKBOX | BS_PUSHLIKE, 142, 264, 64, 26, ID_DEAF);
     c[20] = b("Go Live", BS_PUSHBUTTON, 210, 264, 64, 26, ID_LIVE);
-    c[8] = cbo(6, 296, 130, ID_MODE);
-    c[9] = b("PTT key: not set", BS_PUSHBUTTON, 142, 295, 132, 25, ID_KEY);
-    c[10] = child(hwnd, "tinycord_slider", "", 0, 6, 326, 268, 22, ID_SENS, dpi, font);
-    c[18] = child(hwnd, "tinycord_slider", "", 0, 6, 352, 268, 22, ID_VOL, dpi, font);
-    c[19] = child(hwnd, "tinycord_slider", "", 0, 6, 378, 268, 22, ID_NSLVL, dpi, font);
-    c[11] = cbo(6, 406, 130, ID_OVERLAY);
-    c[12] = b("Speakers only", BS_AUTOCHECKBOX, 144, 406, 128, 22, ID_SPK);
-    c[24] = child(hwnd, "tinycord_slider", "", 0, 6, 432, 200, 22, ID_OVCLEAR, dpi, font);
-    c[25] = b("Move", BS_PUSHBUTTON, 210, 431, 64, 24, ID_OVMOVE);
-    c[27] = b("AI noise removal (like Krisp)", BS_AUTOCHECKBOX, 8, 458, 264, 22, ID_AINS);
-    c[14] = b("Clarity boost", BS_AUTOCHECKBOX, 8, 482, 128, 22, ID_NS);
-    c[15] = b("Auto gain", BS_AUTOCHECKBOX, 144, 482, 128, 22, ID_AGC);
-    c[13] = b("Keep on top", BS_AUTOCHECKBOX, 8, 506, 128, 22, ID_TOP);
-    c[22] = b("Chat", BS_PUSHBUTTON, 142, 504, 64, 24, ID_CHAT);
-    c[23] = b("Update", BS_PUSHBUTTON, 210, 504, 64, 24, ID_UPDATE);
-    c[16] = cbo(6, 530, 130, ID_MIC);
-    c[17] = cbo(142, 530, 132, ID_SPKDEV);
+    // Section headings: a small bold title and a thin line after it.
+    let bold = with_ui(|u| u.bold).unwrap_or(font);
+    let heading = |title: &str, y: i32| {
+        let w = 6 + title.chars().count() as i32 * 7;
+        child(hwnd, "STATIC", title, SS_LEFT as u32, 6, y, w, 16, 0, dpi, bold);
+        // SS_ETCHEDHORZ (0x10): a thin sunken line.
+        child(hwnd, "STATIC", "", 0x10, w + 8, y + 8, 268 - w - 2, 2, 0, dpi, font);
+    };
+
+    heading("VOICE & MIC", 298);
+    c[8] = cbo(6, 318, 130, ID_MODE);
+    c[9] = b("PTT key: not set", BS_PUSHBUTTON, 142, 317, 132, 25, ID_KEY);
+    c[10] = child(hwnd, "tinycord_slider", "", 0, 6, 348, 268, 22, ID_SENS, dpi, font);
+    c[18] = child(hwnd, "tinycord_slider", "", 0, 6, 374, 268, 22, ID_VOL, dpi, font);
+    c[19] = child(hwnd, "tinycord_slider", "", 0, 6, 400, 268, 22, ID_NSLVL, dpi, font);
+    c[27] = b("AI noise removal (like Krisp)", BS_AUTOCHECKBOX, 8, 426, 264, 22, ID_AINS);
+    c[14] = b("Clarity boost", BS_AUTOCHECKBOX, 8, 450, 128, 22, ID_NS);
+    c[15] = b("Auto gain", BS_AUTOCHECKBOX, 144, 450, 128, 22, ID_AGC);
+    c[16] = cbo(6, 476, 132, ID_MIC);
+    c[17] = cbo(142, 476, 132, ID_SPKDEV);
+
+    heading("OVERLAY", 508);
+    c[11] = cbo(6, 528, 132, ID_OVERLAY);
+    c[12] = b("Speakers only", BS_AUTOCHECKBOX, 146, 528, 126, 22, ID_SPK);
+    c[24] = child(hwnd, "tinycord_slider", "", 0, 6, 556, 200, 22, ID_OVCLEAR, dpi, font);
+    c[25] = b("Move", BS_PUSHBUTTON, 210, 555, 64, 24, ID_OVMOVE);
+
+    // Bottom row.
+    child(hwnd, "STATIC", "", 0x10, 6, 588, 268, 2, 0, dpi, font);
+    c[13] = b("Keep on top", BS_AUTOCHECKBOX, 8, 598, 128, 22, ID_TOP);
+    c[22] = b("Chat", BS_PUSHBUTTON, 142, 596, 64, 24, ID_CHAT);
+    c[23] = b("Update", BS_PUSHBUTTON, 210, 596, 64, 24, ID_UPDATE);
     SendMessageW(c[16], CB_SETDROPPEDWIDTH, sc(dpi, 320) as usize, 0);
     SendMessageW(c[17], CB_SETDROPPEDWIDTH, sc(dpi, 320) as usize, 0);
 
@@ -864,13 +881,9 @@ unsafe fn on_command(id: i32, code: u32) {
                 join_selected();
             }
         }
-        (ID_LIVE, BN_CLICKED) => {
-            if state().live.is_some() {
-                state::send(Cmd::StopLive);
-            } else {
-                crate::ui_live::open();
-            }
-        }
+        // Opens the Go Live window, also while live: change the stream's
+        // settings or stop it there (closing that window doesn't lock you out).
+        (ID_LIVE, BN_CLICKED) => crate::ui_live::open(),
         (ID_MUTE, BN_CLICKED) => {
             state().muted = SendMessageW(c[6], BM_GETCHECK, 0, 0) == 1;
             state::send(Cmd::UpdateSelf);
@@ -1118,15 +1131,11 @@ fn build_rows() -> Vec<Row> {
             here,
             live: false,
             viewer: false,
+            voice_icon: 0,
         });
         for (uid, name, vs) in s.members_of(g, ch.id) {
             let mut text = name;
             let me = uid == s.me;
-            if vs.deaf {
-                text.push_str("  (deaf)");
-            } else if vs.mute {
-                text.push_str("  (muted)");
-            }
             if me {
                 if let Some(l) = &s.live {
                     text.push_str(&format!("  ({} watching)", l.viewers.len()));
@@ -1148,6 +1157,7 @@ fn build_rows() -> Vec<Row> {
                 here,
                 live: vs.streaming || (me && s.live.is_some()),
                 viewer: s.live.as_ref().is_some_and(|l| l.viewers.contains(&uid)),
+                voice_icon: if vs.deaf { 2 } else if vs.mute { 1 } else { 0 },
             });
         }
     }
@@ -1245,7 +1255,7 @@ unsafe fn refresh() {
     set_text(c[5], if selected_live() { "Watch" } else if joined { "Leave" } else { "Join" });
     SendMessageW(c[6], BM_SETCHECK, muted as usize, 0);
     SendMessageW(c[7], BM_SETCHECK, deaf as usize, 0);
-    set_text(c[20], if live { "Stop Live" } else { "Go Live" });
+    set_text(c[20], if live { "Live..." } else { "Go Live" });
     let pings = state().pings.len();
     set_text(c[22], &if pings > 0 { format!("Chat ({pings} @)") } else { "Chat".to_string() });
     set_text(c[9], &key_txt);
@@ -1422,20 +1432,29 @@ unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
                 },
             );
             let vb_w = viewer_badge_w(bh);
-            if row.viewer {
-                // Name, cut short if needed, then the play badge right after it.
-                rc.right = (rc.left + text_w(hdc, &row.text)).min(rc.right - sc(dpi, 6) - vb_w);
+            // Marks after the name: muted/deafened, then the play badge.
+            let icon_w = if row.voice_icon != 0 { sc(dpi, 5) + sc(dpi, 14) } else { 0 };
+            let badge_w = if row.viewer { sc(dpi, 6) + vb_w } else { 0 };
+            if icon_w + badge_w > 0 {
+                // Name, cut short if needed, then the marks right after it.
+                rc.right = (rc.left + text_w(hdc, &row.text)).min(rc.right - icon_w - badge_w);
             }
             let fm = paint::metrics(name_font);
             let top = paint::baseline_for(fm, cy) - fm.ascent;
             let mut tr = RECT { left: rc.left, top, right: rc.right, bottom: top + fm.height };
             let t = wide(&row.text);
             DrawTextW(hdc, t.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_TOP | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if row.voice_icon != 0 {
+                let mut cv = paint::Canvas::new(sc(dpi, 14), row_h);
+                cv.fill(bg_rgb);
+                voice_icon(&mut cv, row.voice_icon, sc(dpi, 7) as f32, cy - rc.top as f32, sc(dpi, 13) as f32);
+                cv.blit(hdc, rc.right + sc(dpi, 5), rc.top);
+            }
             if row.viewer {
                 let mut cv = paint::Canvas::new(vb_w, row_h);
                 cv.fill(bg_rgb);
                 viewer_badge(&mut cv, 0, cy - rc.top as f32, bh);
-                cv.blit(hdc, rc.right + sc(dpi, 6), rc.top);
+                cv.blit(hdc, rc.right + icon_w + sc(dpi, 6), rc.top);
             }
         }
     }
@@ -1459,9 +1478,9 @@ const SENS_MIN_DB: f32 = -80.0;
 fn slider_bar(dpi: i32, w: i32, id: i32) -> (i32, i32) {
     if id == ID_OVCLEAR {
         // Shorter slider (the Move button sits next to it).
-        return (sc(dpi, 72), w - sc(dpi, 36));
+        return (sc(dpi, 80), w - sc(dpi, 36));
     }
-    (sc(dpi, 78), w - sc(dpi, 48))
+    (sc(dpi, 92), w - sc(dpi, 46))
 }
 
 unsafe fn slider_set_from_x(hwnd: HWND, x: i32) {
@@ -2124,6 +2143,8 @@ struct OvLine {
     text: String,
     talking: bool,
     dim: bool,
+    /// 0 = nothing, 1 = muted, 2 = deafened (red mark after the name).
+    voice_icon: u8,
     /// Streaming (us or a friend): red "LIVE" badge after the name.
     live: bool,
     /// Watching our stream: soft cyan "play" badge after the name.
@@ -2142,6 +2163,7 @@ fn overlay_lines(moving: bool) -> Vec<OvLine> {
             text: "Drag me, then press Done".into(),
             talking: false,
             dim: false,
+            voice_icon: 0,
             live: false,
             viewer: false,
             extra: String::new(),
@@ -2165,6 +2187,7 @@ fn overlay_lines(moving: bool) -> Vec<OvLine> {
                 text: name,
                 talking: s.is_speaking(uid),
                 dim: vs.mute || vs.deaf,
+                voice_icon: if vs.deaf { 2 } else if vs.mute { 1 } else { 0 },
                 live: me_live || vs.streaming,
                 viewer: viewers.contains(&uid),
                 extra: if me_live && elsewhere > 0 { format!("+{elsewhere}") } else { String::new() },
@@ -2185,6 +2208,31 @@ fn overlay_lines(moving: bool) -> Vec<OvLine> {
 const LIVE_RED: paint::Rgb = paint::Rgb(237, 66, 69);
 const VIEWER_CYAN: paint::Rgb = paint::Rgb(46, 150, 172);
 const WHITE: paint::Rgb = paint::Rgb(255, 255, 255);
+
+/// Discord-style red for muted / deafened marks.
+const MUTE_RED: paint::Rgb = paint::Rgb(242, 63, 66);
+
+/// Muted (1) or deafened (2) mark: a crossed-out microphone or headphones,
+/// `s` pixels square, centred at (cx, cy).
+fn voice_icon(c: &mut paint::Canvas, kind: u8, cx: f32, cy: f32, s: f32) {
+    let w = (s * 0.11).max(1.2);
+    if kind == 2 {
+        // Headphones: band over the top, two ear cups.
+        c.half_ring(cx, cy + s * 0.04, s * 0.34, w, true, MUTE_RED, 1.0);
+        for side in [-1.0f32, 1.0] {
+            let x = cx + side * s * 0.34;
+            c.round_rect(x - s * 0.1, cy - s * 0.02, x + s * 0.1, cy + s * 0.38, s * 0.06, MUTE_RED, 1.0);
+        }
+    } else {
+        // Microphone: capsule, holder, stem and base.
+        c.round_rect(cx - s * 0.15, cy - s * 0.44, cx + s * 0.15, cy + s * 0.1, s * 0.15, MUTE_RED, 1.0);
+        c.half_ring(cx, cy - s * 0.04, s * 0.27, w, false, MUTE_RED, 1.0);
+        c.line((cx, cy + s * 0.24), (cx, cy + s * 0.4), w, MUTE_RED, 1.0);
+        c.line((cx - s * 0.17, cy + s * 0.42), (cx + s * 0.17, cy + s * 0.42), w, MUTE_RED, 1.0);
+    }
+    // The cross-out line.
+    c.line((cx - s * 0.44, cy - s * 0.44), (cx + s * 0.44, cy + s * 0.44), w * 1.2, MUTE_RED, 1.0);
+}
 
 /// Width of the red "LIVE" badge in `font`.
 unsafe fn live_badge_w(font: HFONT, dpi: i32) -> i32 {
@@ -2252,6 +2300,9 @@ unsafe fn render_overlay(
         .map(|l| {
             let name_w = paint::text_width(font, &l.text).min(max_name);
             let mut w = h + sc(dpi, 3) + name_w;
+            if l.voice_icon != 0 {
+                w += sc(dpi, 6) + sc(dpi, 14);
+            }
             if l.viewer {
                 w += sp + viewer_badge_w(bh);
             }
@@ -2323,8 +2374,14 @@ unsafe fn render_overlay(
             paint::Rgb(235, 235, 240)
         };
         let mut x = x0 + h + sc(dpi, 3);
-        c.text(font, &l.text, x, paint::baseline_for(fm, cy), name_w, name_c, 1.0);
+        // A soft shadow keeps names readable even with very see-through pills.
+        c.text_shadowed(font, &l.text, x, paint::baseline_for(fm, cy), name_w, name_c, (dpi / 96).max(1));
         x += name_w;
+        if l.voice_icon != 0 {
+            x += sc(dpi, 6);
+            voice_icon(&mut c, l.voice_icon, x as f32 + sc(dpi, 7) as f32, cy, sc(dpi, 14) as f32);
+            x += sc(dpi, 14);
+        }
         if l.viewer {
             x += sp;
             viewer_badge(&mut c, x, cy, bh);
@@ -2507,6 +2564,7 @@ mod overlay_preview {
                 text: t.into(),
                 talking,
                 dim,
+                voice_icon: if dim { 2 } else { 0 },
                 live,
                 viewer,
                 extra: extra.into(),

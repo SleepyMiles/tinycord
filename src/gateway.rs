@@ -773,9 +773,19 @@ async fn dispatch(
                 learn_member(gid, &d["member"]);
             }
             let uid = id(&d["user_id"]);
-            let before = state().voice.get(&uid).map(|v| (v.guild, v.channel));
+            let (before, was_streaming) = {
+                let s = state();
+                let v = s.voice.get(&uid);
+                (v.map(|v| (v.guild, v.channel)), v.is_some_and(|v| v.streaming))
+            };
             learn_voice_state(gid, d);
-            join_leave_chime(uid, before, Some((gid, id(&d["channel_id"]))).filter(|x| x.1 != 0));
+            let after = Some((gid, id(&d["channel_id"]))).filter(|x| x.1 != 0);
+            join_leave_chime(uid, before, after);
+            // A stream starting / stopping in our channel (ours or a friend's).
+            let streaming = d["self_stream"].as_bool().unwrap_or(false) && after.is_some();
+            if before == after && streaming != was_streaming && after.is_some() && after == state().joined {
+                crate::voice::shared().play_sfx(crate::audio::stream_sound(streaming));
+            }
             let me = state().me;
             if uid == me {
                 let ch = id(&d["channel_id"]);

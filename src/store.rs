@@ -47,7 +47,7 @@ pub fn load_settings() {
                 }
             }
             "ptt_key" => s.ptt_key = v.trim().parse().unwrap_or(0),
-            "overlay" => s.overlay = v.trim().parse().unwrap_or(2).min(crate::state::OVERLAY_MAX),
+            "overlay" => s.overlay = v.trim().parse().unwrap_or(1).min(crate::state::OVERLAY_MAX),
             "on_top" => s.keep_on_top = v.trim() == "1",
             "chat_last" => {
                 if let Some((g, c)) = v.trim().split_once(':') {

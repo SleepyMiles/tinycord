@@ -125,11 +125,16 @@ impl Shared {
 
     /// Play the "someone joined" (rising) or "someone left" (falling) chime.
     pub fn chime(&self, join: bool) {
+        self.play_sfx(chime(join));
+    }
+
+    /// Queue a UI sound (skipped during a burst, so they don't pile up).
+    pub fn play_sfx(&self, sound: Vec<f32>) {
         let mut q = self.sfx_out.lock();
         if q.len() > RATE / 2 {
-            return; // a burst of joins: don't pile them up
+            return;
         }
-        q.extend(chime(join));
+        q.extend(sound);
     }
 
     /// Queue decoded stream audio (48 kHz mono i16).
@@ -164,6 +169,36 @@ pub fn chime(join: bool) -> Vec<f32> {
     }
     let peak = out.iter().fold(0f32, |m, x| m.max(x.abs()));
     out.iter().map(|x| x / peak * 0.16).collect()
+}
+
+/// Quick soft notes one after another (`step_ms` apart), normalised to
+/// `peak`. The building block of our UI sounds.
+fn notes(freqs: &[f32], step_ms: usize, note_ms: usize, decay: f32, peak: f32) -> Vec<f32> {
+    let step = RATE * step_ms / 1000;
+    let len = RATE * note_ms / 1000;
+    let mut out = vec![0f32; step * freqs.len().saturating_sub(1) + len];
+    for (k, f) in freqs.iter().enumerate() {
+        for i in 0..len {
+            let t = i as f32 / RATE as f32;
+            let env = (t / 0.004).min(1.0) * (-t * decay).exp();
+            let w = 2.0 * std::f32::consts::PI * f * t;
+            out[k * step + i] += env * (w.sin() + 0.2 * (2.0 * w).sin());
+        }
+    }
+    let top = out.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-6);
+    out.iter().map(|x| x / top * peak).collect()
+}
+
+/// A stream starts (C5 E5 G5, rising) or stops (falling).
+pub fn stream_sound(start: bool) -> Vec<f32> {
+    let f = if start { [523.25, 659.25, 783.99] } else { [783.99, 659.25, 523.25] };
+    notes(&f, 80, 260, 16.0, 0.15)
+}
+
+/// Someone starts (G5 C6) or stops (C6 G5) watching our stream: softer.
+pub fn viewer_sound(joined: bool) -> Vec<f32> {
+    let f = if joined { [783.99, 1046.5] } else { [1046.5, 783.99] };
+    notes(&f, 60, 180, 24.0, 0.11)
 }
 
 /// Message ping: a quick, bright two-note "pop" (A5 then E6), ~0.25 s.
@@ -489,7 +524,7 @@ struct MicProcessor {
     prev_in: [f32; DenoiseState::FRAME_SIZE],
     /// AI noise removal worker while it's switched on (dropping it frees
     /// the model).
-    dfn: Option<crate::dfn::Link>,
+    dfn: Option<crate::dfn::Ai>,
 }
 
 /// Limiter look-ahead (2 ms) and ceiling.
@@ -531,11 +566,11 @@ impl MicProcessor {
         // model) when switched off. Until it's loaded, RNNoise carries on.
         let ai = shared.ai_ns.load(Ordering::Relaxed) && !external;
         if ai && self.dfn.is_none() {
-            self.dfn = Some(crate::dfn::Link::start());
+            self.dfn = Some(crate::dfn::Ai::start());
         } else if !ai && self.dfn.is_some() {
             self.dfn = None;
         }
-        let ai_ready = self.dfn.as_ref().is_some_and(|l| l.ready());
+        let ai_ready = self.dfn.as_mut().is_some_and(|a| a.ready());
         let agc_on = shared.auto_gain.load(Ordering::Relaxed);
         let threshold = f32::from_bits(shared.vad_db.load(Ordering::Relaxed));
         let volume = f32::from_bits(shared.input_volume.load(Ordering::Relaxed)).clamp(0.0, 2.0);
@@ -547,19 +582,14 @@ impl MicProcessor {
             for (d, s) in self.frame_in.iter_mut().zip(chunk) {
                 *d = s * 32768.0;
             }
-            let vad_prob = if let (true, Some(link)) = (ai_ready, self.dfn.as_mut()) {
+            let vad_prob = if let (true, Some(ai)) = (ai_ready, self.dfn.as_mut()) {
                 let mut f = [0f32; N];
                 for (d, s) in f.iter_mut().zip(self.frame_in.iter()) {
                     *d = *s / 32768.0;
                 }
-                match link.process(&f) {
-                    Some(clean) => {
-                        for (d, s) in self.frame_out.iter_mut().zip(clean.iter()) {
-                            *d = *s * 32768.0;
-                        }
-                    }
-                    // Filling up, or the worker ran late: a frame of silence.
-                    None => self.frame_out.fill(0.0),
+                ai.process(&mut f);
+                for (d, s) in self.frame_out.iter_mut().zip(f.iter()) {
+                    *d = *s * 32768.0;
                 }
                 1.0
             } else if ns_on {
@@ -578,7 +608,9 @@ impl MicProcessor {
                 1.0
             };
             self.prev_in.copy_from_slice(&self.frame_in);
-            let clarity = shared.clarity.load(Ordering::Relaxed) && !external;
+            // The AI already shapes the voice: the presence shelf on top of
+            // it sounds harsh, so it's skipped then (like with Krisp's mic).
+            let clarity = shared.clarity.load(Ordering::Relaxed) && !external && !ai_ready;
 
             let mut sum = 0f32;
             for s in self.frame_out.iter_mut() {
@@ -956,8 +988,26 @@ fn build_input(dev: &cpal::Device, shared: Arc<Shared>) -> Option<cpal::Stream> 
     let mut rs = Converter::new(cfg.sample_rate, RATE as u32);
     let mut mono: Vec<f32> = Vec::new();
     let mut at48: Vec<f32> = Vec::new();
-    let mut proc = MicProcessor::new();
     let mut downmix = Downmix::new(ch);
+    // Cleanup (noise removal, gain, limiter) runs on its own thread, not in
+    // this callback: the sound card's callback must return quickly, and the
+    // AI noise removal sometimes takes longer than 10 ms for one frame.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);
+    let sh = shared.clone();
+    std::thread::Builder::new()
+        .name("mic".into())
+        .spawn(move || {
+            let mut proc = MicProcessor::new();
+            let mut out = VecDeque::new();
+            // Ends when the mic closes (the callback, holding `tx`, is dropped).
+            while let Ok(chunk) = rx.recv() {
+                proc.run(&chunk, &mut out, &sh);
+                let mut m = sh.mic.lock();
+                m.extend(out.drain(..));
+                trim_with_crossfade(&mut m, MIC_MAX, MIC_PREROLL);
+            }
+        })
+        .ok()?;
     let mut handle = move |data: &[f32]| {
         if data.iter().filter(|x| x.abs() >= 0.99).count() >= 3 {
             shared.last_clip_ms.store(shared.now_ms().max(1), Ordering::Relaxed);
@@ -967,9 +1017,7 @@ fn build_input(dev: &cpal::Device, shared: Arc<Shared>) -> Option<cpal::Stream> 
         rs.set_fast(backlog > MIC_CATCHUP);
         at48.clear();
         rs.run(&mono, &mut at48);
-        let mut m = shared.mic.lock();
-        proc.run(&at48, &mut m, &shared);
-        trim_with_crossfade(&mut m, MIC_MAX, MIC_PREROLL);
+        let _ = tx.try_send(at48.clone());
     };
     let err = |e| eprintln!("mic error: {e}");
     let stream = match fmt {
@@ -1389,6 +1437,18 @@ mod tests {
             assert!(c[c.len() - 1].abs() < 0.01, "ends quietly");
         }
         assert_ne!(chime(true), chime(false));
+        for (sound, peak) in [
+            (stream_sound(true), 0.15),
+            (stream_sound(false), 0.15),
+            (viewer_sound(true), 0.11),
+            (viewer_sound(false), 0.11),
+            (message_sound(), 0.16),
+        ] {
+            let p = sound.iter().fold(0f32, |m, x| m.max(x.abs()));
+            assert!((p - peak).abs() < 0.005, "peak {p}");
+            assert!(sound[0].abs() < 0.01, "starts silent (no click)");
+            assert!(sound.len() < RATE / 2, "short");
+        }
     }
 
     #[test]

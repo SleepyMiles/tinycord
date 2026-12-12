@@ -239,6 +239,12 @@ pub async fn on_event(t: &str, d: &Value, session_id: Option<String>) {
                 let ids: Vec<u64> = ids.into_iter().filter(|x| *x != me).collect();
                 if ids != l.viewers {
                     tracing::info!("stream viewers: {}", ids.len());
+                    // Someone started / stopped watching us.
+                    let joined = ids.iter().any(|x| !l.viewers.contains(x));
+                    let left = l.viewers.iter().any(|x| !ids.contains(x));
+                    if joined || left {
+                        crate::voice::shared().play_sfx(crate::audio::viewer_sound(joined));
+                    }
                 }
                 l.viewers = ids;
             }

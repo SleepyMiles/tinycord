@@ -2,115 +2,104 @@
 //! the closest free thing to Discord's Krisp.
 //!
 //! - Nothing is loaded unless it's switched on. Switching it off drops the
-//!   link, the worker thread ends and the model's memory (~28 MB) is freed.
+//!   model and hands its memory back to Windows.
 //! - The 8 MB model isn't in tinycord.exe: it's downloaded once to
 //!   %APPDATA%\tinycord and must match a fixed SHA-256 before it's used.
-//! - It runs on its own thread with a 20 ms cushion, so a slow frame never
-//!   stalls the sound card's capture callback.
+//! - It runs on the mic thread (not the sound card's capture callback), in
+//!   step with the mic, frame by frame: nothing is skipped or zero-filled.
 
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::Array2;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// One 10 ms frame at 48 kHz (DeepFilterNet's hop, and our mic frame).
 pub const HOP: usize = 480;
 
+/// How much noise may be taken away, at most (dB). Removing *everything*
+/// (upstream's default, 100 dB) leaves voices hollow and "underwater"; a
+/// little background left in keeps them natural, like Krisp does.
+const ATTEN_LIMIT_DB: f32 = 22.0;
+
 const MODEL_URL: &str = "https://github.com/Rikorose/DeepFilterNet/raw/v0.5.6/models/DeepFilterNet3_onnx.tar.gz";
 const MODEL_SHA256: &str = "c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616";
 const MODEL_FILE: &str = "DeepFilterNet3_onnx.tar.gz";
 
-type Frame = Box<[f32; HOP]>;
-
-/// The mic side of the worker. Drop it to switch AI noise removal off.
-pub struct Link {
-    tx: SyncSender<Frame>,
-    rx: Receiver<Frame>,
-    ready: Arc<AtomicBool>,
-    /// Cleaned frames waiting for us (to catch up after a hiccup).
-    waiting: Arc<AtomicUsize>,
-    primed: bool,
+/// AI noise removal, owned by the mic thread. Created when switched on: the
+/// model file is fetched/checked in the background, then the model itself
+/// is built on the mic thread (it can't move between threads). Dropping it
+/// frees the model.
+pub struct Ai {
+    params: Arc<Mutex<Option<Result<DfParams, String>>>>,
+    model: Option<DfTract>,
+    noisy: Array2<f32>,
+    enh: Array2<f32>,
 }
 
-impl Link {
-    /// Start loading (downloading the model the first time). Until
-    /// `ready()`, the caller keeps using its normal noise removal.
-    pub fn start() -> Link {
-        let (tx, in_rx) = sync_channel::<Frame>(8);
-        let (out_tx, rx) = sync_channel::<Frame>(8);
-        let ready = Arc::new(AtomicBool::new(false));
-        let waiting = Arc::new(AtomicUsize::new(0));
-        let (r2, w2) = (ready.clone(), waiting.clone());
-        let _ = std::thread::Builder::new().name("dfn".into()).spawn(move || worker(in_rx, out_tx, r2, w2));
-        Link { tx, rx, ready, waiting, primed: false }
-    }
-
-    pub fn ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
-    }
-
-    /// Feed one frame (-1..1). Returns the cleaned frame from 20 ms ago, or
-    /// None while filling up / if the worker ran late (play silence then).
-    pub fn process(&mut self, frame: &[f32; HOP]) -> Option<Frame> {
-        if !self.primed {
-            for _ in 0..2 {
-                let _ = self.tx.try_send(Box::new([0.0; HOP]));
+impl Ai {
+    /// Start getting the model ready. Until `ready()`, the caller keeps
+    /// using its normal noise removal.
+    pub fn start() -> Ai {
+        let params = Arc::new(Mutex::new(None));
+        let slot = params.clone();
+        let _ = std::thread::Builder::new().name("dfn-load".into()).spawn(move || {
+            let p = load_params();
+            if let Err(e) = &p {
+                tracing::warn!("AI noise removal unavailable: {e}");
+                crate::state::set_status(format!("AI noise removal unavailable: {e}"));
             }
-            self.primed = true;
+            *slot.lock() = Some(p);
+        });
+        Ai { params, model: None, noisy: Array2::zeros((1, HOP)), enh: Array2::zeros((1, HOP)) }
+    }
+
+    /// True once the model runs (builds it, ~0.3 s, the first time the
+    /// file is ready).
+    pub fn ready(&mut self) -> bool {
+        if self.model.is_some() {
+            return true;
         }
-        let _ = self.tx.try_send(Box::new(*frame));
-        let mut out = self.rx.try_recv().ok();
-        if out.is_some() {
-            self.waiting.fetch_sub(1, Ordering::Relaxed);
-        }
-        // Fell behind after a hiccup: skip a frame to keep the delay short.
-        if self.waiting.load(Ordering::Relaxed) > 2 {
-            if let Ok(newer) = self.rx.try_recv() {
-                self.waiting.fetch_sub(1, Ordering::Relaxed);
-                out = Some(newer);
+        let Some(Ok(params)) = self.params.lock().take() else { return false };
+        let rp = RuntimeParams::default_with_ch(1).with_atten_lim(ATTEN_LIMIT_DB);
+        match DfTract::new(params, &rp) {
+            Ok(m) => {
+                self.model = Some(m);
+                tracing::info!("AI noise removal on");
+                crate::state::set_status("AI noise removal on");
+                true
+            }
+            Err(e) => {
+                tracing::warn!("AI noise removal unavailable: {e}");
+                crate::state::set_status(format!("AI noise removal unavailable: {e}"));
+                false
             }
         }
-        out
     }
-}
 
-fn worker(rx: Receiver<Frame>, tx: SyncSender<Frame>, ready: Arc<AtomicBool>, waiting: Arc<AtomicUsize>) {
-    let mut model = match load() {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::warn!("AI noise removal unavailable: {e}");
-            crate::state::set_status(format!("AI noise removal unavailable: {e}"));
-            return;
-        }
-    };
-    ready.store(true, Ordering::Relaxed);
-    tracing::info!("AI noise removal on");
-    crate::state::set_status("AI noise removal on");
-    let mut noisy = Array2::<f32>::zeros((1, HOP));
-    let mut enh = Array2::<f32>::zeros((1, HOP));
-    // Ends when the Link is dropped (switched off, or the mic closed).
-    while let Ok(frame) = rx.recv() {
-        for (d, s) in noisy.iter_mut().zip(frame.iter()) {
+    /// Clean one frame (-1..1) in place, in step with the mic: nothing is
+    /// skipped or replaced with silence. Returns false if not loaded yet.
+    pub fn process(&mut self, frame: &mut [f32; HOP]) -> bool {
+        let Some(model) = self.model.as_mut() else { return false };
+        for (d, s) in self.noisy.iter_mut().zip(frame.iter()) {
             *d = *s;
         }
-        let mut out = Box::new([0.0f32; HOP]);
-        match model.process(noisy.view(), enh.view_mut()) {
-            Ok(_) => {
-                for (d, s) in out.iter_mut().zip(enh.iter()) {
-                    *d = *s;
-                }
+        if model.process(self.noisy.view(), self.enh.view_mut()).is_ok() {
+            for (d, s) in frame.iter_mut().zip(self.enh.iter()) {
+                *d = *s;
             }
-            Err(_) => out.copy_from_slice(&frame[..]),
         }
-        waiting.fetch_add(1, Ordering::Relaxed);
-        if tx.send(out).is_err() {
-            break;
+        true
+    }
+}
+
+impl Drop for Ai {
+    fn drop(&mut self) {
+        if self.model.take().is_some() {
+            release_freed_memory();
+            tracing::info!("AI noise removal off (model freed)");
         }
     }
-    drop(model);
-    release_freed_memory();
-    tracing::info!("AI noise removal off (model freed)");
 }
 
 /// Hand memory we just freed back to Windows: without this the heap keeps
@@ -123,9 +112,9 @@ fn release_freed_memory() {
     }
 }
 
-/// The model from disk, downloading it the first time (or if the file
-/// there isn't exactly the one we expect).
-fn load() -> Result<DfTract, String> {
+/// The model file from disk, downloading it the first time (or if the
+/// file there isn't exactly the one we expect).
+fn load_params() -> Result<DfParams, String> {
     let path = crate::store::dir().join(MODEL_FILE);
     let good = std::fs::read(&path).map(|b| sha256_hex(&b) == MODEL_SHA256).unwrap_or(false);
     if !good {
@@ -138,8 +127,7 @@ fn load() -> Result<DfTract, String> {
         std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
     }
-    let params = DfParams::new(path).map_err(|e| e.to_string())?;
-    DfTract::new(params, &RuntimeParams::default_with_ch(1)).map_err(|e| e.to_string())
+    DfParams::new(path).map_err(|e| e.to_string())
 }
 
 fn download() -> Result<Vec<u8>, String> {
@@ -199,40 +187,41 @@ mod tests {
         }
     }
 
-    /// Switch it on, clean a second of noise, switch it off: memory goes up
-    /// while on and comes back down after. Needs the model (downloads it the
-    /// first time), so run it by hand:
+    /// Switch it on, clean a second of noise, switch it off: every frame
+    /// is processed, memory goes up while on and comes back down after.
+    /// Needs the model (downloads it the first time), so run it by hand:
     /// `cargo test --release dfn::tests::on_off_memory -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn on_off_memory() {
         let before = ram_mb();
-        let mut link = Link::start();
+        let mut ai = Ai::start();
         let t = std::time::Instant::now();
-        while !link.ready() {
+        while !ai.ready() {
             assert!(t.elapsed().as_secs() < 120, "model didn't load");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let mut seed = 1u32;
-        let mut got = 0;
-        for _ in 0..100 {
+        let (mut done, mut noise_in, mut noise_out) = (0, 0f64, 0f64);
+        for _ in 0..200 {
             let mut f = [0f32; HOP];
             for x in f.iter_mut() {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 *x = ((seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5) * 0.05;
+                noise_in += (*x as f64).powi(2);
             }
-            got += link.process(&f).is_some() as usize;
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            done += ai.process(&mut f) as usize;
+            noise_out += f.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
         }
         let on = ram_mb();
-        drop(link);
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(ai);
         let off = ram_mb();
         println!(
-            "working set: before {:.1}, on {:.1}, off {:.1} MB | private: before {:.1}, on {:.1}, off {:.1} MB; {got}/100 frames back",
-            before.0, on.0, off.0, before.1, on.1, off.1
+            "working set: before {:.1}, on {:.1}, off {:.1} MB | private: before {:.1}, on {:.1}, off {:.1} MB; {done}/200 frames; noise {:.1} dB lower",
+            before.0, on.0, off.0, before.1, on.1, off.1,
+            10.0 * (noise_in / noise_out.max(1e-12)).log10()
         );
-        assert!(got >= 95, "frames came back: {got}");
+        assert_eq!(done, 200, "every frame processed");
         assert!(off.1 < on.1 - 8.0, "memory freed when off");
     }
 

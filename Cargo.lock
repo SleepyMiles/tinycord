@@ -4514,7 +4514,7 @@ dependencies = [
 
 [[package]]
 name = "tinycord"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "async-trait",
  "cpal",
