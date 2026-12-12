@@ -56,6 +56,10 @@ pub fn load_settings() {
             }
             "user_vol" => crate::voice::load_user_volumes(v),
             "speakers_only" => s.overlay_speakers_only = v.trim() == "1",
+            "overlay_clear" => s.overlay_clear = v.trim().parse().unwrap_or(45).min(100),
+            "overlay_xy" => {
+                s.overlay_xy = v.trim().split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))
+            }
             "guild" => s.selected_guild = v.trim().parse().unwrap_or(0),
             "mic" => {
                 s.mic_chosen = true;
@@ -115,7 +119,7 @@ pub fn save_settings() {
         crate::voice::shared().vad_db.load(std::sync::atomic::Ordering::Relaxed),
     );
     let text = format!(
-        "mode={}\nptt_key={}\noverlay={}\nspeakers_only={}\nguild={}\nvad_db={}\nnoise_suppression={}\nauto_gain={}\n{}speakers={}\ninput_volume={}\nns_strength={}\nclarity={}\nstream_volume={}\nstream_pin={}\nlive_monitor={}\nlive_res={}\nlive_fps={}\nlive_sound={}\nlive_quality={}\non_top={}\nchat_last={}:{}\nuser_vol={}\n",
+        "mode={}\nptt_key={}\noverlay={}\nspeakers_only={}\nguild={}\nvad_db={}\nnoise_suppression={}\nauto_gain={}\n{}speakers={}\ninput_volume={}\nns_strength={}\nclarity={}\nstream_volume={}\nstream_pin={}\nlive_monitor={}\nlive_res={}\nlive_fps={}\nlive_sound={}\nlive_quality={}\non_top={}\nchat_last={}:{}\nuser_vol={}\noverlay_clear={}\noverlay_xy={}\n",
         match s.mode {
             MicMode::Open => "open",
             MicMode::Voice => "voice",
@@ -144,6 +148,8 @@ pub fn save_settings() {
         s.chat_last.0,
         s.chat_last.1,
         crate::voice::user_volumes_text(),
+        s.overlay_clear,
+        s.overlay_xy.map(|(x, y)| format!("{x},{y}")).unwrap_or_default(),
     );
     drop(s);
     let _ = std::fs::write(dir().join("settings.txt"), text);
@@ -226,6 +232,8 @@ mod tests {
             {
                 let mut s = state();
                 s.overlay = overlay;
+                s.overlay_xy = Some((-30, 400));
+                s.overlay_clear = 70;
                 s.overlay_speakers_only = true;
                 s.keep_on_top = true;
                 s.mode = MicMode::Ptt;
@@ -236,6 +244,8 @@ mod tests {
             {
                 let mut s = state();
                 s.overlay = 2;
+                s.overlay_xy = None;
+                s.overlay_clear = 45;
                 s.overlay_speakers_only = false;
                 s.keep_on_top = false;
                 s.mode = MicMode::Voice;
@@ -245,6 +255,7 @@ mod tests {
             load_settings();
             let s = state();
             assert_eq!(s.overlay, overlay, "overlay position");
+            assert_eq!((s.overlay_xy, s.overlay_clear), (Some((-30, 400)), 70));
             assert!(s.overlay_speakers_only && s.keep_on_top);
             assert_eq!((s.mode, s.ptt_key), (MicMode::Ptt, 5));
             assert_eq!(s.live_cfg, cfg);

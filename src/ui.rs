@@ -43,17 +43,20 @@ const ID_LIVE: i32 = 120;
 const ID_LOGOUT: i32 = 121;
 const ID_CHAT: i32 = 122;
 const ID_UPDATE: i32 = 123;
+const ID_OVCLEAR: i32 = 124;
+const ID_OVMOVE: i32 = 125;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_TOPMOST: usize = 2;
 
-const OVERLAY_NAMES: [&str; 6] = [
+const OVERLAY_NAMES: [&str; 7] = [
     "Overlay: off",
     "Overlay: top-left",
     "Overlay: top-right",
     "Overlay: bottom-left",
     "Overlay: bottom-right",
     "Overlay: left-middle",
+    "Overlay: custom spot",
 ];
 
 #[derive(Clone, PartialEq)]
@@ -79,7 +82,7 @@ struct Row {
 struct Ui {
     hwnd: HWND,
     overlay: HWND,
-    c: [HWND; 24],
+    c: [HWND; 26],
     font: HFONT,
     bold: HFONT,
     ofont: HFONT,
@@ -137,6 +140,10 @@ pub(crate) fn wide(s: &str) -> Vec<u16> {
 pub(crate) fn main_info() -> Option<(HWND, HFONT, i32)> {
     with_ui(|u| (u.hwnd, u.font, u.dpi))
 }
+
+/// The overlay is being dragged into place (Move button). An atomic, so
+/// the overlay's hit-testing never has to borrow the UI state.
+static OV_MOVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     UI.with(|u| u.borrow_mut().as_mut().map(f))
@@ -302,7 +309,7 @@ pub fn run() {
             *u.borrow_mut() = Some(Ui {
                 hwnd: null_mut(),
                 overlay: null_mut(),
-                c: [null_mut(); 24],
+                c: [null_mut(); 26],
                 font: make_font(dpi, 9, FW_NORMAL as i32),
                 bold: make_font(dpi, 9, FW_BOLD as i32),
                 ofont: make_font_q(dpi, 11, FW_SEMIBOLD as i32, ANTIALIASED_QUALITY as u32),
@@ -321,7 +328,7 @@ pub fn run() {
         });
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut r = RECT { left: 0, top: 0, right: sc(dpi, 280), bottom: sc(dpi, 510) };
+        let mut r = RECT { left: 0, top: 0, right: sc(dpi, 280), bottom: sc(dpi, 536) };
         AdjustWindowRect(&mut r, style, 0);
         let title = wide("tinycord");
         let hwnd = CreateWindowExW(
@@ -433,7 +440,7 @@ unsafe fn create_controls(hwnd: HWND) {
     let cbo = |x, y, w, id| {
         child(hwnd, "COMBOBOX", "", ts | WS_VSCROLL | CBS_DROPDOWNLIST as u32, x, y, w, 300, id, dpi, font)
     };
-    let mut c = [null_mut(); 24];
+    let mut c = [null_mut(); 26];
     c[0] = child(hwnd, "STATIC", "Starting...", SS_LEFT as u32 | SS_ENDELLIPSIS as u32, 6, 6, 268, 18, ID_STATUS, dpi, font);
     c[1] = child(hwnd, "EDIT", "", ts | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32, 6, 28, 190, 24, ID_TOKEN, dpi, font);
     c[2] = b("Log in", BS_PUSHBUTTON, 202, 28, 72, 24, ID_LOGIN);
@@ -463,13 +470,15 @@ unsafe fn create_controls(hwnd: HWND) {
     c[19] = child(hwnd, "tinycord_slider", "", 0, 6, 378, 268, 22, ID_NSLVL, dpi, font);
     c[11] = cbo(6, 406, 130, ID_OVERLAY);
     c[12] = b("Speakers only", BS_AUTOCHECKBOX, 144, 406, 128, 22, ID_SPK);
-    c[14] = b("Clarity boost", BS_AUTOCHECKBOX, 8, 432, 128, 22, ID_NS);
-    c[15] = b("Auto gain", BS_AUTOCHECKBOX, 144, 432, 128, 22, ID_AGC);
-    c[13] = b("Keep on top", BS_AUTOCHECKBOX, 8, 456, 128, 22, ID_TOP);
-    c[22] = b("Chat", BS_PUSHBUTTON, 142, 454, 64, 24, ID_CHAT);
-    c[23] = b("Update", BS_PUSHBUTTON, 210, 454, 64, 24, ID_UPDATE);
-    c[16] = cbo(6, 480, 130, ID_MIC);
-    c[17] = cbo(142, 480, 132, ID_SPKDEV);
+    c[24] = child(hwnd, "tinycord_slider", "", 0, 6, 432, 200, 22, ID_OVCLEAR, dpi, font);
+    c[25] = b("Move", BS_PUSHBUTTON, 210, 431, 64, 24, ID_OVMOVE);
+    c[14] = b("Clarity boost", BS_AUTOCHECKBOX, 8, 458, 128, 22, ID_NS);
+    c[15] = b("Auto gain", BS_AUTOCHECKBOX, 144, 458, 128, 22, ID_AGC);
+    c[13] = b("Keep on top", BS_AUTOCHECKBOX, 8, 482, 128, 22, ID_TOP);
+    c[22] = b("Chat", BS_PUSHBUTTON, 142, 480, 64, 24, ID_CHAT);
+    c[23] = b("Update", BS_PUSHBUTTON, 210, 480, 64, 24, ID_UPDATE);
+    c[16] = cbo(6, 506, 130, ID_MIC);
+    c[17] = cbo(142, 506, 132, ID_SPKDEV);
     SendMessageW(c[16], CB_SETDROPPEDWIDTH, sc(dpi, 320) as usize, 0);
     SendMessageW(c[17], CB_SETDROPPEDWIDTH, sc(dpi, 320) as usize, 0);
 
@@ -894,6 +903,7 @@ unsafe fn on_command(id: i32, code: u32) {
             state::send(Cmd::RestartAudio);
         }
         (ID_CHAT, BN_CLICKED) => crate::ui_chat::open(None),
+        (ID_OVMOVE, BN_CLICKED) => toggle_overlay_move(),
         (ID_UPDATE, BN_CLICKED) => {
             use crate::update::{self, Update};
             match update::status() {
@@ -1195,7 +1205,7 @@ unsafe fn refresh() {
 }
 
 /// Update button text; restarts into the new exe once it's downloaded.
-unsafe fn update_button(c: &[HWND; 24]) {
+unsafe fn update_button(c: &[HWND; 26]) {
     use crate::update::Update;
     let st = crate::update::status();
     let label = match &st {
@@ -1222,7 +1232,7 @@ unsafe fn restart_into(exe: &std::path::Path) {
     }
 }
 
-unsafe fn update_devices(c: &[HWND; 24]) {
+unsafe fn update_devices(c: &[HWND; 26]) {
     let (ins, outs, mic, spk) = {
         let s = state();
         (s.input_devices.clone(), s.output_devices.clone(), s.mic_device.clone(), s.spk_device.clone())
@@ -1372,7 +1382,11 @@ unsafe fn text_w(hdc: HDC, s: &str) -> i32 {
 const SENS_MIN_DB: f32 = -80.0;
 
 /// (bar left, bar right) inside a slider of client width `w`.
-fn slider_bar(dpi: i32, w: i32) -> (i32, i32) {
+fn slider_bar(dpi: i32, w: i32, id: i32) -> (i32, i32) {
+    if id == ID_OVCLEAR {
+        // Shorter slider (the Move button sits next to it).
+        return (sc(dpi, 72), w - sc(dpi, 36));
+    }
     (sc(dpi, 78), w - sc(dpi, 48))
 }
 
@@ -1380,13 +1394,17 @@ unsafe fn slider_set_from_x(hwnd: HWND, x: i32) {
     let dpi = with_ui(|u| u.dpi).unwrap_or(96);
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
-    let (l, r) = slider_bar(dpi, rc.right);
+    let (l, r) = slider_bar(dpi, rc.right, GetDlgCtrlID(hwnd));
     let frac = ((x - l) as f32 / (r - l).max(1) as f32).clamp(0.0, 1.0);
     let sh = crate::voice::shared();
     let id = GetDlgCtrlID(hwnd);
     if id == ID_SENS {
         let db = SENS_MIN_DB + frac * -SENS_MIN_DB;
         sh.vad_db.store(db.round().to_bits(), Ordering::Relaxed);
+    } else if id == ID_OVCLEAR {
+        state().overlay_clear = (frac * 20.0).round() as u8 * 5; // 5% steps
+        with_ui(|u| u.overlay_lines.clear());
+        update_overlay();
     } else if id == ID_NSLVL {
         // 0% = off; otherwise RNNoise at that strength.
         let k = (frac * 20.0).round() / 20.0; // 5% steps
@@ -1446,7 +1464,7 @@ unsafe extern "system" fn slider_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let sh = crate::voice::shared();
             let id = GetDlgCtrlID(hwnd);
             let is_sens = id == ID_SENS;
-            let (l, r) = slider_bar(dpi, rc.right);
+            let (l, r) = slider_bar(dpi, rc.right, id);
             let bh = sc(dpi, 10);
             let top = (rc.bottom - bh) / 2;
             let fill = |x0: i32, x1: i32, color: COLORREF| {
@@ -1466,6 +1484,10 @@ unsafe extern "system" fn slider_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     fill(l, l + ((r - l) as f32 * lf) as i32, color);
                 }
                 ("Sensitivity", format!("{:.0} dB", thr), (thr - SENS_MIN_DB) / -SENS_MIN_DB)
+            } else if id == ID_OVCLEAR {
+                let k = state().overlay_clear as f32 / 100.0;
+                fill(l, l + ((r - l) as f32 * k) as i32, rgb(46, 150, 172));
+                ("See-through", format!("{:.0}%", k * 100.0), k)
             } else if id == ID_NSLVL {
                 let on = sh.noise_suppression.load(Ordering::Relaxed);
                 let k = if on { f32::from_bits(sh.ns_strength.load(Ordering::Relaxed)) } else { 0.0 };
@@ -2033,16 +2055,27 @@ struct OvLine {
 }
 
 /// Lines for the overlay.
-fn overlay_lines() -> Vec<OvLine> {
+fn overlay_lines(moving: bool) -> Vec<OvLine> {
+    // While being moved there's always something to grab.
+    let sample = || {
+        vec![OvLine {
+            text: "Drag me, then press Done".into(),
+            talking: false,
+            dim: false,
+            live: false,
+            viewer: false,
+            extra: String::new(),
+        }]
+    };
     let s = state();
-    if s.overlay == 0 {
+    if s.overlay == 0 && !moving {
         return Vec::new();
     }
-    let Some((g, c)) = s.joined else { return Vec::new() };
+    let Some((g, c)) = s.joined else { return if moving { sample() } else { Vec::new() } };
     let members = s.members_of(g, c);
     let viewers: &[u64] = s.live.as_ref().map_or(&[], |l| &l.viewers[..]);
     let elsewhere = viewers.iter().filter(|v| !members.iter().any(|m| m.0 == **v)).count();
-    members
+    let lines: Vec<OvLine> = members
         .into_iter()
         .map(|(uid, name, vs)| {
             let me_live = uid == s.me && s.live.is_some();
@@ -2057,8 +2090,13 @@ fn overlay_lines() -> Vec<OvLine> {
         })
         // Speakers-only still keeps live people, so the LIVE badge doesn't
         // vanish.
-        .filter(|l| l.talking || l.live || !s.overlay_speakers_only)
-        .collect()
+        .filter(|l| l.talking || l.live || moving || !s.overlay_speakers_only)
+        .collect();
+    if lines.is_empty() && moving {
+        sample()
+    } else {
+        lines
+    }
 }
 
 // Badge colours (shared by the overlay and the member list).
@@ -2104,7 +2142,18 @@ fn viewer_badge(c: &mut paint::Canvas, x: i32, cy: f32, h: i32) {
 /// Lay out and paint the overlay: one see-through rounded pill per person
 /// (like Discord's in-game overlay), nothing between them. `right` lines
 /// the pills up on the right edge (overlay in a right-hand corner).
-unsafe fn render_overlay(lines: &[OvLine], dpi: i32, font: HFONT, badge_font: HFONT, right: bool) -> paint::Canvas {
+/// `bg` is the pills' opacity (0..1); `moving` adds a highlight around
+/// everything (being dragged into place).
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_overlay(
+    lines: &[OvLine],
+    dpi: i32,
+    font: HFONT,
+    badge_font: HFONT,
+    right: bool,
+    bg: f32,
+    moving: bool,
+) -> paint::Canvas {
     let h = sc(dpi, 24);
     let gap = sc(dpi, 4);
     let (pad_l, pad_r, sp) = (sc(dpi, 9), sc(dpi, 10), sc(dpi, 7));
@@ -2133,11 +2182,15 @@ unsafe fn render_overlay(lines: &[OvLine], dpi: i32, font: HFONT, badge_font: HF
         .collect();
     let width = layout.iter().map(|x| x.1).max().unwrap_or(1);
     let n = lines.len() as i32;
-    let mut c = paint::Canvas::new(width, n * h + (n - 1).max(0) * gap);
+    let pad = if moving { sc(dpi, 8) } else { 0 };
+    let mut c = paint::Canvas::new(width + 2 * pad, n * h + (n - 1).max(0) * gap + 2 * pad);
+    if moving {
+        c.round_rect(0.0, 0.0, c.w as f32, c.h as f32, sc(dpi, 12) as f32, VIEWER_CYAN, 0.45);
+    }
     for (i, (l, (name_w, pill_w))) in lines.iter().zip(layout).enumerate() {
-        let y0 = i as i32 * (h + gap);
-        let x0 = if right { width - pill_w } else { 0 };
-        c.round_rect(x0 as f32, y0 as f32, (x0 + pill_w) as f32, (y0 + h) as f32, h as f32 / 2.0, paint::Rgb(18, 19, 22), 0.72);
+        let y0 = pad + i as i32 * (h + gap);
+        let x0 = pad + if right { width - pill_w } else { 0 };
+        c.round_rect(x0 as f32, y0 as f32, (x0 + pill_w) as f32, (y0 + h) as f32, h as f32 / 2.0, paint::Rgb(18, 19, 22), bg);
         let cy = y0 as f32 + h as f32 / 2.0;
         let dot_c = if l.talking { paint::Rgb(60, 235, 110) } else { paint::Rgb(112, 112, 120) };
         c.circle((x0 + pad_l) as f32 + dot as f32 / 2.0, cy, dot as f32 / 2.0, dot_c, 1.0);
@@ -2170,12 +2223,13 @@ unsafe fn render_overlay(lines: &[OvLine], dpi: i32, font: HFONT, badge_font: HF
 }
 
 unsafe fn update_overlay() {
-    let lines = overlay_lines();
+    let moving = OV_MOVING.load(Ordering::Relaxed);
     let Some((ov, old, ofont, tagfont, dpi)) =
         with_ui(|u| (u.overlay, u.overlay_lines.clone(), u.ofont, u.tagfont, u.dpi))
     else {
         return;
     };
+    let lines = overlay_lines(moving);
     if lines == old {
         return;
     }
@@ -2184,21 +2238,76 @@ unsafe fn update_overlay() {
         ShowWindow(ov, SW_HIDE);
         return;
     }
-    let corner = state().overlay;
-    let canvas = render_overlay(&lines, dpi, ofont, tagfont, matches!(corner, 2 | 4));
-    let (width, height) = (canvas.w, canvas.h);
+    let (corner, xy, clear) = {
+        let s = state();
+        (s.overlay, s.overlay_xy, s.overlay_clear)
+    };
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let sh = GetSystemMetrics(SM_CYSCREEN);
+    // While moving, stay where the mouse put it.
+    let mut cur: RECT = std::mem::zeroed();
+    let here = (moving && IsWindowVisible(ov) != 0 && GetWindowRect(ov, &mut cur) != 0).then_some(cur);
+    let right = match (here, corner) {
+        (Some(r), _) => (r.left + r.right) / 2 > sw / 2,
+        (None, 6) => xy.is_some_and(|(x, _)| x > sw / 2),
+        (None, c) => matches!(c, 2 | 4),
+    };
+    let canvas = render_overlay(&lines, dpi, ofont, tagfont, right, 1.0 - clear as f32 / 100.0, moving);
+    let (width, height) = (canvas.w, canvas.h);
     let m = sc(dpi, 12);
-    let (x, y) = match corner {
-        1 => (m, m),
-        2 => (sw - width - m, m),
-        3 => (m, sh - height - m),
-        4 => (sw - width - m, sh - height - m),
+    let (x, y) = match (here, corner, xy) {
+        // Keep the edge it's anchored by (right edge on the right half).
+        (Some(r), ..) => (if right { r.right - width } else { r.left }, r.top),
+        (None, 6, Some((x, y))) => (if right { x - width } else { x }, y),
+        (None, 1, _) => (m, m),
+        (None, 2, _) => (sw - width - m, m),
+        (None, 3, _) => (m, sh - height - m),
+        (None, 4, _) => (sw - width - m, sh - height - m),
         _ => (m, (sh - height) / 2),
     };
+    let (x, y) = (x.clamp(0, (sw - width).max(0)), y.clamp(0, (sh - height).max(0)));
     canvas.show_layered(ov, x, y);
     SetWindowPos(ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+/// Move button: let the overlay be dragged (it stops being click-through
+/// until Done), or finish.
+unsafe fn toggle_overlay_move() {
+    let moving = !OV_MOVING.load(Ordering::Relaxed);
+    OV_MOVING.store(moving, Ordering::Relaxed);
+    let Some((ov, c)) = with_ui(|u| {
+        u.overlay_lines.clear();
+        (u.overlay, u.c)
+    }) else {
+        return;
+    };
+    let ex = GetWindowLongPtrW(ov, GWL_EXSTYLE);
+    let ex = if moving { ex & !(WS_EX_TRANSPARENT as isize) } else { ex | WS_EX_TRANSPARENT as isize };
+    SetWindowLongPtrW(ov, GWL_EXSTYLE, ex);
+    set_text(c[25], if moving { "Done" } else { "Move" });
+    if !moving {
+        save_overlay_spot(ov);
+    }
+    update_overlay();
+}
+
+/// Remember where the overlay was dragged to (custom spot).
+unsafe fn save_overlay_spot(ov: HWND) {
+    let mut r: RECT = std::mem::zeroed();
+    if IsWindowVisible(ov) == 0 || GetWindowRect(ov, &mut r) == 0 {
+        return;
+    }
+    let sw = GetSystemMetrics(SM_CXSCREEN);
+    let x = if (r.left + r.right) / 2 > sw / 2 { r.right } else { r.left };
+    {
+        let mut s = state();
+        s.overlay = 6;
+        s.overlay_xy = Some((x, r.top));
+    }
+    store::save_settings();
+    if let Some(c) = with_ui(|u| u.c) {
+        SendMessageW(c[11], CB_SETCURSEL, 6, 0);
+    }
 }
 
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2210,7 +2319,15 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             EndPaint(hwnd, &ps);
             0
         }
+        // Being moved: the whole overlay is a drag handle.
+        WM_NCHITTEST if OV_MOVING.load(Ordering::Relaxed) => HTCAPTION as isize,
         WM_NCHITTEST => HTTRANSPARENT as isize,
+        WM_EXITSIZEMOVE => {
+            save_overlay_spot(hwnd);
+            with_ui(|u| u.overlay_lines.clear());
+            update_overlay();
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -2266,7 +2383,9 @@ mod overlay_preview {
                 line("FREDDYTINO", true, false, true, true, ""),
                 line("มหาหมาเห่า", false, true, false, true, ""),
             ];
-            let c = render_overlay(&lines, dpi, font, tag, false);
+            let c = render_overlay(&lines, dpi, font, tag, false, 0.55, false);
+            let moved = render_overlay(&lines, dpi, font, tag, false, 0.55, true);
+            assert!(moved.w > c.w && moved.px[(2 * moved.w + moved.w / 2) as usize][3] > 0, "highlight while moving");
             assert!(c.w > 100 && c.h > 3 * sc(dpi, 24));
             // Between two pills (the gap) everything is see-through.
             let gap_y = sc(dpi, 24) + 1;

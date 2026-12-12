@@ -182,8 +182,13 @@ pub struct State {
     pub ptt_key: u32,
     pub capturing_key: bool,
     /// 0 = off, 1 top-left, 2 top-right, 3 bottom-left, 4 bottom-right,
-    /// 5 left-middle (OVERLAY_MAX)
+    /// 5 left-middle, 6 custom spot at `overlay_xy` (OVERLAY_MAX)
     pub overlay: u8,
+    /// Custom overlay spot: (x, y) of its top edge; x is the left edge on
+    /// the left half of the screen, the right edge on the right half.
+    pub overlay_xy: Option<(i32, i32)>,
+    /// How see-through the overlay's backgrounds are, 0-100 %.
+    pub overlay_clear: u8,
     /// Main window stays on top of other windows.
     pub keep_on_top: bool,
     pub overlay_speakers_only: bool,
@@ -272,6 +277,8 @@ fn cell() -> &'static Mutex<State> {
             ptt_key: 0,
             capturing_key: false,
             overlay: 2,
+            overlay_xy: None,
+            overlay_clear: 45,
             keep_on_top: false,
             overlay_speakers_only: false,
             selected_guild: 0,
@@ -308,7 +315,7 @@ pub enum Cmd {
 }
 
 /// Highest overlay position number (see `State::overlay`).
-pub const OVERLAY_MAX: u8 = 5;
+pub const OVERLAY_MAX: u8 = 6;
 
 static CMD: OnceLock<UnboundedSender<Cmd>> = OnceLock::new();
 
