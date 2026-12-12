@@ -57,6 +57,8 @@ pub struct TextChan {
 pub struct Dm {
     pub id: u64,
     pub name: String,
+    /// The friend in a one-to-one DM (for their picture); 0 for groups.
+    pub user: u64,
     /// Newest message id (for sorting, newest first).
     pub last: u64,
 }

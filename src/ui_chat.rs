@@ -13,7 +13,8 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    EM_CHARFROMPOS, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINEINDEX, EM_LINESCROLL, EM_SETLIMITTEXT,
+    DRAWITEMSTRUCT, EM_CHARFROMPOS, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINEINDEX, EM_LINESCROLL,
+    EM_SETLIMITTEXT, MEASUREITEMSTRUCT,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::*;
@@ -41,6 +42,8 @@ struct ChatUi {
     /// Server list entries (0 = direct messages) and channel list entries.
     guild_ids: Vec<u64>,
     chan_ids: Vec<u64>,
+    /// Which server the channel list is for (0 = direct messages).
+    chan_guild: u64,
     shown: Option<(u64, u64)>, // (channel, version) on screen
     /// Clickable [image]/[file] labels in the message box: UTF-16 range, link.
     links: Vec<(usize, usize, String)>,
@@ -196,7 +199,11 @@ pub unsafe fn open(target: Option<(u64, u64)>) {
 unsafe fn build(hwnd: HWND) {
     let Some((_, font, dpi)) = main_info() else { return };
     let ts = WS_TABSTOP;
-    let cbo = |id| child(hwnd, "COMBOBOX", "", ts | WS_VSCROLL | CBS_DROPDOWNLIST as u32, 0, 0, 10, 300, id, dpi, font);
+    // Drawn by us: server icons and DM pictures next to the names.
+    let cbo = |id| {
+        let style = ts | WS_VSCROLL | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32;
+        child(hwnd, "COMBOBOX", "", style, 0, 0, 10, 300, id, dpi, font)
+    };
     let srv = cbo(ID_SRV);
     let chan = cbo(ID_CHAN);
     let msgs = child(
@@ -231,6 +238,7 @@ unsafe fn build(hwnd: HWND) {
             dpi,
             guild_ids: Vec::new(),
             chan_ids: Vec::new(),
+            chan_guild: 0,
             shown: None,
             links: Vec::new(),
             hover: false,
@@ -317,6 +325,7 @@ unsafe fn fill_channels(guild: u64) {
     };
     let Some(chan) = with(|c| {
         c.chan_ids = ids;
+        c.chan_guild = guild;
         c.chan
     }) else {
         return;
@@ -588,8 +597,43 @@ pub unsafe fn remove_tray() {
     }
 }
 
+/// Repaint the server / channel lists (a picture arrived).
+pub fn repaint_lists() {
+    if let Some((srv, chan)) = with(|c| (c.srv, c.chan)) {
+        unsafe {
+            InvalidateRect(srv, null(), 0);
+            InvalidateRect(chan, null(), 0);
+        }
+    }
+}
+
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_MEASUREITEM => {
+            let mi = lp as *mut MEASUREITEMSTRUCT;
+            let dpi = with(|c| c.dpi).unwrap_or(96);
+            (*mi).itemHeight = sc(dpi, 20) as u32;
+            1
+        }
+        WM_DRAWITEM => {
+            let di = &*(lp as *const DRAWITEMSTRUCT);
+            let item = di.itemID as usize;
+            if di.CtlID == ID_SRV as u32 {
+                // Servers by icon; "Direct messages" gets a letter.
+                let gid = with(|c| c.guild_ids.get(item).copied()).flatten().unwrap_or(0);
+                crate::ui::draw_pic_item(di, crate::avatar::server(gid), true);
+            } else if di.CtlID == ID_CHAN as u32 {
+                // DMs by the friend's picture; a server's channels by name only.
+                let (guild, ch) = with(|c| (c.chan_guild, c.chan_ids.get(item).copied())).unwrap_or((0, None));
+                if guild == 0 {
+                    let user = ch.and_then(|ch| state().dms.iter().find(|d| d.id == ch).map(|d| d.user)).unwrap_or(0);
+                    crate::ui::draw_pic_item(di, crate::avatar::get(user), true);
+                } else {
+                    crate::ui::draw_pic_item(di, None, false);
+                }
+            }
+            1
+        }
         WM_CREATE => {
             build(hwnd);
             0

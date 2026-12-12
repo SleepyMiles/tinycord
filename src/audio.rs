@@ -235,14 +235,26 @@ pub fn play_message_sound(speakers_open: bool) {
         }
         return;
     }
+    static WAV: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    play_outside_voice(&WAV, message_sound);
+}
+
+/// Our own "left the channel" chime. Our speakers close as we leave, so it
+/// goes through Windows' default output.
+pub fn play_self_leave() {
+    static WAV: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    play_outside_voice(&WAV, || chime(false));
+}
+
+/// Play one of our sounds through Windows' default output (when our own
+/// speakers aren't open). `wav` keeps the WAV alive: PlaySound reads it
+/// while it plays.
+fn play_outside_voice(wav: &'static std::sync::OnceLock<Vec<u8>>, make: fn() -> Vec<f32>) {
     #[cfg(any(windows, wincheck))]
     {
-        use std::sync::OnceLock;
         use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-        // A WAV in memory (kept: PlaySound reads it while it plays).
-        static WAV: OnceLock<Vec<u8>> = OnceLock::new();
-        let wav = WAV.get_or_init(|| {
-            let pcm: Vec<i16> = message_sound().iter().map(|x| (x * 32767.0) as i16).collect();
+        let wav = wav.get_or_init(|| {
+            let pcm: Vec<i16> = make().iter().map(|x| (x * 32767.0) as i16).collect();
             let data = pcm.len() as u32 * 2;
             let mut w = Vec::with_capacity(44 + data as usize);
             w.extend_from_slice(b"RIFF");

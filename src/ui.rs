@@ -98,6 +98,8 @@ struct Ui {
     rows: Vec<Row>,
     guild_cache: Vec<(u64, String)>,
     status_cache: String,
+    /// Picture arrivals already shown (see avatar::generation).
+    pics_seen: u64,
     overlay_lines: Vec<OvLine>,
     /// Set once we've started the updated exe.
     restarting: bool,
@@ -351,6 +353,7 @@ pub fn run() {
                 rows: Vec::new(),
                 guild_cache: Vec::new(),
                 status_cache: String::new(),
+                pics_seen: 0,
                 overlay_lines: Vec::new(),
                 restarting: false,
                 logged_in_shown: None,
@@ -476,7 +479,20 @@ unsafe fn create_controls(hwnd: HWND) {
     c[0] = child(hwnd, "STATIC", "Starting...", SS_LEFT as u32 | SS_ENDELLIPSIS as u32, 6, 6, 268, 18, ID_STATUS, dpi, font);
     c[1] = child(hwnd, "EDIT", "", ts | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32, 6, 28, 190, 24, ID_TOKEN, dpi, font);
     c[2] = b("Log in", BS_PUSHBUTTON, 202, 28, 72, 24, ID_LOGIN);
-    c[3] = cbo(6, 28, 120, ID_GUILD);
+    // Servers, with their icons (drawn by us).
+    c[3] = child(
+        hwnd,
+        "COMBOBOX",
+        "",
+        ts | WS_VSCROLL | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+        6,
+        28,
+        120,
+        300,
+        ID_GUILD,
+        dpi,
+        font,
+    );
     // Our Discord status (Online / Idle / DND / Invisible).
     c[26] = cbo(130, 28, 66, ID_PRESENCE);
     c[21] = b("Log out", BS_PUSHBUTTON, 202, 28, 72, 24, ID_LOGOUT);
@@ -1211,6 +1227,12 @@ unsafe fn refresh() {
         ShowWindow(c[21], b);
         with_ui(|u| u.logged_in_shown = Some(logged_in));
     }
+    // New pictures arrived: repaint the lists that show them.
+    let gen = crate::avatar::generation();
+    if with_ui(|u| std::mem::replace(&mut u.pics_seen, gen) != gen).unwrap_or(false) {
+        InvalidateRect(c[3], null(), 0);
+        crate::ui_chat::repaint_lists();
+    }
     if guilds != cached_guilds {
         SendMessageW(c[3], CB_RESETCONTENT, 0, 0);
         for (_, name) in &guilds {
@@ -1337,6 +1359,11 @@ unsafe fn update_devices(c: &[HWND; 28]) {
 }
 
 unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
+    if di.CtlID == ID_GUILD as u32 {
+        let gid = with_ui(|u| u.guild_cache.get(di.itemID as usize).map(|g| g.0)).flatten();
+        draw_pic_item(di, gid.and_then(crate::avatar::server), true);
+        return;
+    }
     if di.CtlID != ID_LIST as u32 || di.itemID == u32::MAX {
         return;
     }
@@ -2208,6 +2235,56 @@ fn overlay_lines(moving: bool) -> Vec<OvLine> {
 const LIVE_RED: paint::Rgb = paint::Rgb(237, 66, 69);
 const VIEWER_CYAN: paint::Rgb = paint::Rgb(46, 150, 172);
 const WHITE: paint::Rgb = paint::Rgb(255, 255, 255);
+
+/// One row of a picture dropdown (servers, DMs): a small round picture,
+/// or the first letter on a blurple circle, then the name. `icon` false =
+/// just the name (e.g. a server's text channels).
+pub(crate) unsafe fn draw_pic_item(di: &DRAWITEMSTRUCT, pic: Option<std::sync::Arc<crate::avatar::Pic>>, icon: bool) {
+    let Some((dpi, font, tagfont)) = with_ui(|u| (u.dpi, u.font, u.tagfont)) else { return };
+    let hdc = di.hDC;
+    let rc = di.rcItem;
+    let selected = di.itemState & ODS_SELECTED != 0;
+    let bg_c = GetSysColor(if selected { COLOR_HIGHLIGHT } else { COLOR_WINDOW });
+    let brush = CreateSolidBrush(bg_c);
+    FillRect(hdc, &rc, brush);
+    DeleteObject(brush as _);
+    if di.itemID == u32::MAX {
+        return;
+    }
+    let n = SendMessageW(di.hwndItem, CB_GETLBTEXTLEN, di.itemID as usize, 0);
+    if n < 0 {
+        return;
+    }
+    let mut buf = vec![0u16; n as usize + 1];
+    SendMessageW(di.hwndItem, CB_GETLBTEXT, di.itemID as usize, buf.as_mut_ptr() as isize);
+    let text = String::from_utf16_lossy(&buf[..n as usize]);
+    let mut x = rc.left + sc(dpi, 4);
+    if icon {
+        let (w, h) = (sc(dpi, 20), rc.bottom - rc.top);
+        let bg = paint::Rgb((bg_c & 0xff) as u8, ((bg_c >> 8) & 0xff) as u8, ((bg_c >> 16) & 0xff) as u8);
+        let mut cv = paint::Canvas::new(w, h);
+        cv.fill(bg);
+        let (cx, cy, r) = (w as f32 / 2.0, h as f32 / 2.0, sc(dpi, 8) as f32);
+        match pic {
+            Some(p) => cv.image_circle(&p, cx, cy, r),
+            None => {
+                cv.circle(cx, cy, r, paint::Rgb(88, 101, 242), 1.0);
+                let letter: String = text.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
+                let tw = paint::text_width(tagfont, &letter);
+                let m = paint::metrics(tagfont);
+                cv.text(tagfont, &letter, (cx as i32) - tw / 2, paint::baseline_for(m, cy), tw + 2, WHITE, 1.0);
+            }
+        }
+        cv.blit(hdc, rc.left + sc(dpi, 2), rc.top);
+        x = rc.left + sc(dpi, 26);
+    }
+    SelectObject(hdc, font as _);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, GetSysColor(if selected { COLOR_HIGHLIGHTTEXT } else { COLOR_WINDOWTEXT }));
+    let mut tr = RECT { left: x, top: rc.top, right: rc.right - sc(dpi, 2), bottom: rc.bottom };
+    let t = wide(&text);
+    DrawTextW(hdc, t.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
 
 /// Discord-style red for muted / deafened marks.
 const MUTE_RED: paint::Rgb = paint::Rgb(242, 63, 66);

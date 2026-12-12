@@ -452,8 +452,10 @@ fn join_leave_chime(uid: u64, before: Option<(u64, u64)>, after: Option<(u64, u6
         (s.me, s.joined)
     };
     let joined = if uid == me {
-        // Our own leave isn't played: the speakers close as we leave.
+        // Our own leave: the speakers close as we leave, so it plays
+        // through Windows' default output instead.
         if after.is_none() {
+            crate::audio::play_self_leave();
             return;
         }
         true
@@ -496,6 +498,11 @@ fn parse_guild(g: &Value) -> Option<Guild> {
         return None;
     }
     let gid = id(&g["id"]);
+    // Server icon hash (newer READY puts it under "properties").
+    let icon = g.get("icon").or_else(|| g["properties"].get("icon"));
+    if icon.is_some() {
+        crate::avatar::set_server_hash(gid, icon.and_then(|i| i.as_str()));
+    }
     let name = g["name"]
         .as_str()
         .or_else(|| g["properties"]["name"].as_str())
@@ -585,7 +592,22 @@ fn parse_dm(c: &Value) -> Option<Dm> {
         names
     };
     let name = c["name"].as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| names.join(", "));
-    Some(Dm { id: id(&c["id"]), name, last: id(&c["last_message_id"]) })
+    // One-to-one DMs show the friend's picture.
+    let user = if kind == 1 {
+        c["recipients"][0]
+            .get("id")
+            .map(id)
+            .or_else(|| c["recipient_ids"].get(0).map(id))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if let Some(u) = c["recipients"].get(0).filter(|_| kind == 1) {
+        if u.get("avatar").is_some() {
+            crate::avatar::set_hash(user, u["avatar"].as_str());
+        }
+    }
+    Some(Dm { id: id(&c["id"]), name, user, last: id(&c["last_message_id"]) })
 }
 
 fn upsert_guild(gd: Guild) {
