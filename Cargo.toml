@@ -1,6 +1,6 @@
 [package]
 name = "tinycord"
-version = "0.4.15"
+version = "0.4.16"
 edition = "2021"
 
 [lints.rust]
@@ -23,7 +23,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Controls", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_UI_HiDpi", "Win32_System_SystemServices", "Win32_Media",
-  "Win32_UI_Shell", "Win32_System_Time",
+  "Win32_UI_Shell", "Win32_System_Time", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Media_Audio",
 ] }
 # Text chat: Discord's web API. Already built for the voice library.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -32,6 +32,10 @@ rubato = "0.16"
 openh264 = "0.9.9"
 # Profile pictures (Discord sends them as small PNGs).
 png = "0.17"
+# "AI noise removal": DeepFilterNet's real-time runtime (vendored, see
+# vendor/deep_filter). Loaded only while switched on.
+deep_filter = { path = "vendor/deep_filter", features = ["tract"] }
+ndarray = "0.15"
 
 # Screen capture (DXGI Desktop Duplication) and system-sound capture.
 [target.'cfg(windows)'.dependencies]

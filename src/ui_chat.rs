@@ -453,6 +453,48 @@ unsafe fn tray_data() -> Option<NOTIFYICONDATAW> {
     Some(nid)
 }
 
+/// A round icon made from someone's profile picture (null if we don't
+/// have it yet). The caller destroys it.
+unsafe fn avatar_icon(uid: u64) -> HICON {
+    let Some(pic) = crate::avatar::get(uid) else { return null_mut() };
+    let n = 64;
+    let mut c = crate::paint::Canvas::new(n, n);
+    c.image_circle(&pic, n as f32 / 2.0, n as f32 / 2.0, n as f32 / 2.0);
+    // Icons want straight (not premultiplied) alpha.
+    let px: Vec<[u8; 4]> = c
+        .px
+        .iter()
+        .map(|p| {
+            let a = p[3] as u32;
+            if a == 0 {
+                [0, 0, 0, 0]
+            } else {
+                let un = |v: u8| ((v as u32 * 255 + a / 2) / a).min(255) as u8;
+                [un(p[0]), un(p[1]), un(p[2]), p[3]]
+            }
+        })
+        .collect();
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = n;
+    bmi.bmiHeader.biHeight = -n;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut core::ffi::c_void = null_mut();
+    let color = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if color.is_null() || bits.is_null() {
+        return null_mut();
+    }
+    std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut [u8; 4], px.len());
+    let mask = CreateBitmap(n, n, 1, 1, null());
+    let ii = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+    let icon = CreateIconIndirect(&ii);
+    DeleteObject(color as _);
+    DeleteObject(mask as _);
+    icon
+}
+
 unsafe fn notify_pings() {
     let (seq, last) = {
         let s = state();
@@ -490,10 +532,23 @@ unsafe fn notify_pings() {
         TRAY.set(true);
     }
     nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO;
+    // The sender's round profile picture if we have it, else tinycord's
+    // icon (not Windows' generic blue "i").
+    let pic_icon = avatar_icon(p.author);
+    // Our own sound instead of Windows' notification ding.
+    nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
+    let in_voice = {
+        let s = state();
+        s.joined.is_some() && s.voice_ready
+    };
+    crate::audio::play_message_sound(in_voice);
+    nid.hBalloonIcon = if pic_icon.is_null() { crate::ui::app_icon() } else { pic_icon };
     put(&mut nid.szInfoTitle, &p.title);
     put(&mut nid.szInfo, if p.text.is_empty() { "(no text)" } else { &p.text });
     Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if !pic_icon.is_null() {
+        DestroyIcon(pic_icon); // the shell keeps its own copy
+    }
     // Also blink the taskbar button if tinycord isn't in front.
     if let Some((main, _, _)) = main_info() {
         let fi = FLASHWINFO {

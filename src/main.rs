@@ -5,6 +5,7 @@ mod avatar;
 mod capture;
 mod chat;
 mod convert;
+mod dfn;
 mod gateway;
 mod golive;
 mod paint;

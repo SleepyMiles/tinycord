@@ -72,6 +72,8 @@ pub struct Shared {
     /// The mic is already cleaned by another app (Krisp's virtual mic):
     /// skip our noise removal and clarity shelf so it isn't processed twice.
     pub external_ns: AtomicBool,
+    /// "AI noise removal" (DeepFilterNet, see dfn.rs) instead of RNNoise.
+    pub ai_ns: AtomicBool,
 }
 
 impl Shared {
@@ -96,6 +98,7 @@ impl Shared {
             clarity: AtomicBool::new(false),
             last_clip_ms: AtomicU64::new(0),
             external_ns: AtomicBool::new(false),
+            ai_ns: AtomicBool::new(false),
         })
     }
 
@@ -161,6 +164,73 @@ pub fn chime(join: bool) -> Vec<f32> {
     }
     let peak = out.iter().fold(0f32, |m, x| m.max(x.abs()));
     out.iter().map(|x| x / peak * 0.16).collect()
+}
+
+/// Message ping: a quick, bright two-note "pop" (A5 then E6), ~0.25 s.
+/// Made here, like the join / leave chimes.
+pub fn message_sound() -> Vec<f32> {
+    let note = |f: f32, len: usize| -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                let env = (t / 0.003).min(1.0) * (-t * 22.0).exp();
+                let w = 2.0 * std::f32::consts::PI * f * t;
+                env * (w.sin() + 0.2 * (2.0 * w).sin())
+            })
+            .collect()
+    };
+    let gap = RATE * 70 / 1000;
+    let mut out = note(880.0, RATE * 220 / 1000);
+    let second = note(1318.5, RATE * 220 / 1000);
+    out.resize(gap + second.len(), 0.0);
+    for (o, s) in out[gap..].iter_mut().zip(second) {
+        *o += s;
+    }
+    let peak = out.iter().fold(0f32, |m, x| m.max(x.abs()));
+    out.iter().map(|x| x / peak * 0.16).collect()
+}
+
+/// Play the message ping: through our speakers when they're open (in
+/// voice), else through Windows' default output.
+pub fn play_message_sound(speakers_open: bool) {
+    if speakers_open {
+        let mut q = crate::voice::shared().sfx_out.lock();
+        if q.len() < RATE / 2 {
+            q.extend(message_sound());
+        }
+        return;
+    }
+    #[cfg(any(windows, wincheck))]
+    {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+        // A WAV in memory (kept: PlaySound reads it while it plays).
+        static WAV: OnceLock<Vec<u8>> = OnceLock::new();
+        let wav = WAV.get_or_init(|| {
+            let pcm: Vec<i16> = message_sound().iter().map(|x| (x * 32767.0) as i16).collect();
+            let data = pcm.len() as u32 * 2;
+            let mut w = Vec::with_capacity(44 + data as usize);
+            w.extend_from_slice(b"RIFF");
+            w.extend_from_slice(&(36 + data).to_le_bytes());
+            w.extend_from_slice(b"WAVEfmt ");
+            w.extend_from_slice(&16u32.to_le_bytes());
+            w.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            w.extend_from_slice(&1u16.to_le_bytes()); // mono
+            w.extend_from_slice(&(RATE as u32).to_le_bytes());
+            w.extend_from_slice(&(RATE as u32 * 2).to_le_bytes());
+            w.extend_from_slice(&2u16.to_le_bytes());
+            w.extend_from_slice(&16u16.to_le_bytes());
+            w.extend_from_slice(b"data");
+            w.extend_from_slice(&data.to_le_bytes());
+            for s in pcm {
+                w.extend_from_slice(&s.to_le_bytes());
+            }
+            w
+        });
+        unsafe {
+            PlaySoundW(wav.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        }
+    }
 }
 
 /// If `q` holds more than `max`, cut it down to `target`, blending 2 ms of the
@@ -417,6 +487,9 @@ struct MicProcessor {
     /// Last input frame, to blend with RNNoise's output (which is one
     /// frame behind) when strength < 100%.
     prev_in: [f32; DenoiseState::FRAME_SIZE],
+    /// AI noise removal worker while it's switched on (dropping it frees
+    /// the model).
+    dfn: Option<crate::dfn::Link>,
 }
 
 /// Limiter look-ahead (2 ms) and ceiling.
@@ -439,6 +512,7 @@ impl MicProcessor {
             shelf: Biquad::high_shelf(3000.0, 4.0, RATE as f32),
             comp: Compressor::new(RATE as f32),
             prev_in: [0.0; DenoiseState::FRAME_SIZE],
+            dfn: None,
         }
     }
 
@@ -453,6 +527,15 @@ impl MicProcessor {
         self.pending.extend_from_slice(input);
         let external = shared.external_ns.load(Ordering::Relaxed);
         let ns_on = shared.noise_suppression.load(Ordering::Relaxed) && !external;
+        // AI noise removal: start it when switched on, drop it (freeing the
+        // model) when switched off. Until it's loaded, RNNoise carries on.
+        let ai = shared.ai_ns.load(Ordering::Relaxed) && !external;
+        if ai && self.dfn.is_none() {
+            self.dfn = Some(crate::dfn::Link::start());
+        } else if !ai && self.dfn.is_some() {
+            self.dfn = None;
+        }
+        let ai_ready = self.dfn.as_ref().is_some_and(|l| l.ready());
         let agc_on = shared.auto_gain.load(Ordering::Relaxed);
         let threshold = f32::from_bits(shared.vad_db.load(Ordering::Relaxed));
         let volume = f32::from_bits(shared.input_volume.load(Ordering::Relaxed)).clamp(0.0, 2.0);
@@ -464,7 +547,22 @@ impl MicProcessor {
             for (d, s) in self.frame_in.iter_mut().zip(chunk) {
                 *d = s * 32768.0;
             }
-            let vad_prob = if ns_on {
+            let vad_prob = if let (true, Some(link)) = (ai_ready, self.dfn.as_mut()) {
+                let mut f = [0f32; N];
+                for (d, s) in f.iter_mut().zip(self.frame_in.iter()) {
+                    *d = *s / 32768.0;
+                }
+                match link.process(&f) {
+                    Some(clean) => {
+                        for (d, s) in self.frame_out.iter_mut().zip(clean.iter()) {
+                            *d = *s * 32768.0;
+                        }
+                    }
+                    // Filling up, or the worker ran late: a frame of silence.
+                    None => self.frame_out.fill(0.0),
+                }
+                1.0
+            } else if ns_on {
                 let p = self.ns.process_frame(&mut self.frame_out, &self.frame_in);
                 // Keep some of the natural voice: full-strength suppression
                 // is what sounds watery/"processed".

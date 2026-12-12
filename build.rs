@@ -8,7 +8,13 @@ fn main() {
     println!("cargo:rerun-if-changed=tinycord.rc");
     println!("cargo:rerun-if-changed=assets/tinycord.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_resource::compile("tinycord.rc", embed_resource::NONE)
+        let v = |k: &str| std::env::var(k).unwrap_or_else(|_| "0".into());
+        let macros = [
+            format!("TC_MAJOR={}", v("CARGO_PKG_VERSION_MAJOR")),
+            format!("TC_MINOR={}", v("CARGO_PKG_VERSION_MINOR")),
+            format!("TC_PATCH={}", v("CARGO_PKG_VERSION_PATCH")),
+        ];
+        embed_resource::compile("tinycord.rc", &macros)
             .manifest_optional()
             .expect("embedding the app icon");
     }

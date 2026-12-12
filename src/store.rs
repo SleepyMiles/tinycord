@@ -57,6 +57,7 @@ pub fn load_settings() {
             "user_vol" => crate::voice::load_user_volumes(v),
             "speakers_only" => s.overlay_speakers_only = v.trim() == "1",
             "overlay_clear" => s.overlay_clear = v.trim().parse().unwrap_or(45).min(100),
+            "ai_ns" => crate::voice::shared().ai_ns.store(v.trim() == "1", std::sync::atomic::Ordering::Relaxed),
             "status" => {
                 if let Some((k, _)) = crate::state::STATUSES.iter().find(|(k, _)| *k == v.trim()) {
                     s.presence = k;
@@ -124,7 +125,7 @@ pub fn save_settings() {
         crate::voice::shared().vad_db.load(std::sync::atomic::Ordering::Relaxed),
     );
     let text = format!(
-        "mode={}\nptt_key={}\noverlay={}\nspeakers_only={}\nguild={}\nvad_db={}\nnoise_suppression={}\nauto_gain={}\n{}speakers={}\ninput_volume={}\nns_strength={}\nclarity={}\nstream_volume={}\nstream_pin={}\nlive_monitor={}\nlive_res={}\nlive_fps={}\nlive_sound={}\nlive_quality={}\non_top={}\nchat_last={}:{}\nuser_vol={}\noverlay_clear={}\noverlay_xy={}\nstatus={}\n",
+        "mode={}\nptt_key={}\noverlay={}\nspeakers_only={}\nguild={}\nvad_db={}\nnoise_suppression={}\nauto_gain={}\n{}speakers={}\ninput_volume={}\nns_strength={}\nclarity={}\nstream_volume={}\nstream_pin={}\nlive_monitor={}\nlive_res={}\nlive_fps={}\nlive_sound={}\nlive_quality={}\non_top={}\nchat_last={}:{}\nuser_vol={}\noverlay_clear={}\noverlay_xy={}\nstatus={}\nai_ns={}\n",
         match s.mode {
             MicMode::Open => "open",
             MicMode::Voice => "voice",
@@ -156,6 +157,7 @@ pub fn save_settings() {
         s.overlay_clear,
         s.overlay_xy.map(|(x, y)| format!("{x},{y}")).unwrap_or_default(),
         s.presence,
+        crate::voice::shared().ai_ns.load(std::sync::atomic::Ordering::Relaxed) as u8,
     );
     drop(s);
     let _ = std::fs::write(dir().join("settings.txt"), text);
@@ -241,6 +243,7 @@ mod tests {
                 s.overlay_xy = Some((-30, 400));
                 s.overlay_clear = 70;
                 s.presence = "dnd";
+                crate::voice::shared().ai_ns.store(true, std::sync::atomic::Ordering::Relaxed);
                 s.overlay_speakers_only = true;
                 s.keep_on_top = true;
                 s.mode = MicMode::Ptt;
@@ -254,6 +257,7 @@ mod tests {
                 s.overlay_xy = None;
                 s.overlay_clear = 45;
                 s.presence = "online";
+                crate::voice::shared().ai_ns.store(false, std::sync::atomic::Ordering::Relaxed);
                 s.overlay_speakers_only = false;
                 s.keep_on_top = false;
                 s.mode = MicMode::Voice;
@@ -265,6 +269,7 @@ mod tests {
             assert_eq!(s.overlay, overlay, "overlay position");
             assert_eq!((s.overlay_xy, s.overlay_clear), (Some((-30, 400)), 70));
             assert_eq!(s.presence, "dnd");
+            assert!(crate::voice::shared().ai_ns.load(std::sync::atomic::Ordering::Relaxed), "AI noise removal");
             assert!(s.overlay_speakers_only && s.keep_on_top);
             assert_eq!((s.mode, s.ptt_key), (MicMode::Ptt, 5));
             assert_eq!(s.live_cfg, cfg);

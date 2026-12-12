@@ -46,6 +46,7 @@ const ID_UPDATE: i32 = 123;
 const ID_OVCLEAR: i32 = 124;
 const ID_OVMOVE: i32 = 125;
 const ID_PRESENCE: i32 = 126;
+const ID_AINS: i32 = 127;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_TOPMOST: usize = 2;
@@ -83,7 +84,7 @@ struct Row {
 struct Ui {
     hwnd: HWND,
     overlay: HWND,
-    c: [HWND; 27],
+    c: [HWND; 28],
     font: HFONT,
     bold: HFONT,
     ofont: HFONT,
@@ -338,7 +339,7 @@ pub fn run() {
             *u.borrow_mut() = Some(Ui {
                 hwnd: null_mut(),
                 overlay: null_mut(),
-                c: [null_mut(); 27],
+                c: [null_mut(); 28],
                 font: make_font(dpi, 9, FW_NORMAL as i32),
                 bold: make_font(dpi, 9, FW_BOLD as i32),
                 ofont: make_font_q(dpi, 11, FW_SEMIBOLD as i32, ANTIALIASED_QUALITY as u32),
@@ -357,7 +358,7 @@ pub fn run() {
         });
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut r = RECT { left: 0, top: 0, right: sc(dpi, 280), bottom: sc(dpi, 536) };
+        let mut r = RECT { left: 0, top: 0, right: sc(dpi, 280), bottom: sc(dpi, 560) };
         AdjustWindowRect(&mut r, style, 0);
         let title = wide("tinycord");
         let hwnd = CreateWindowExW(
@@ -469,7 +470,7 @@ unsafe fn create_controls(hwnd: HWND) {
     let cbo = |x, y, w, id| {
         child(hwnd, "COMBOBOX", "", ts | WS_VSCROLL | CBS_DROPDOWNLIST as u32, x, y, w, 300, id, dpi, font)
     };
-    let mut c = [null_mut(); 27];
+    let mut c = [null_mut(); 28];
     c[0] = child(hwnd, "STATIC", "Starting...", SS_LEFT as u32 | SS_ENDELLIPSIS as u32, 6, 6, 268, 18, ID_STATUS, dpi, font);
     c[1] = child(hwnd, "EDIT", "", ts | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32, 6, 28, 190, 24, ID_TOKEN, dpi, font);
     c[2] = b("Log in", BS_PUSHBUTTON, 202, 28, 72, 24, ID_LOGIN);
@@ -503,13 +504,14 @@ unsafe fn create_controls(hwnd: HWND) {
     c[12] = b("Speakers only", BS_AUTOCHECKBOX, 144, 406, 128, 22, ID_SPK);
     c[24] = child(hwnd, "tinycord_slider", "", 0, 6, 432, 200, 22, ID_OVCLEAR, dpi, font);
     c[25] = b("Move", BS_PUSHBUTTON, 210, 431, 64, 24, ID_OVMOVE);
-    c[14] = b("Clarity boost", BS_AUTOCHECKBOX, 8, 458, 128, 22, ID_NS);
-    c[15] = b("Auto gain", BS_AUTOCHECKBOX, 144, 458, 128, 22, ID_AGC);
-    c[13] = b("Keep on top", BS_AUTOCHECKBOX, 8, 482, 128, 22, ID_TOP);
-    c[22] = b("Chat", BS_PUSHBUTTON, 142, 480, 64, 24, ID_CHAT);
-    c[23] = b("Update", BS_PUSHBUTTON, 210, 480, 64, 24, ID_UPDATE);
-    c[16] = cbo(6, 506, 130, ID_MIC);
-    c[17] = cbo(142, 506, 132, ID_SPKDEV);
+    c[27] = b("AI noise removal (like Krisp)", BS_AUTOCHECKBOX, 8, 458, 264, 22, ID_AINS);
+    c[14] = b("Clarity boost", BS_AUTOCHECKBOX, 8, 482, 128, 22, ID_NS);
+    c[15] = b("Auto gain", BS_AUTOCHECKBOX, 144, 482, 128, 22, ID_AGC);
+    c[13] = b("Keep on top", BS_AUTOCHECKBOX, 8, 506, 128, 22, ID_TOP);
+    c[22] = b("Chat", BS_PUSHBUTTON, 142, 504, 64, 24, ID_CHAT);
+    c[23] = b("Update", BS_PUSHBUTTON, 210, 504, 64, 24, ID_UPDATE);
+    c[16] = cbo(6, 530, 130, ID_MIC);
+    c[17] = cbo(142, 530, 132, ID_SPKDEV);
     SendMessageW(c[16], CB_SETDROPPEDWIDTH, sc(dpi, 320) as usize, 0);
     SendMessageW(c[17], CB_SETDROPPEDWIDTH, sc(dpi, 320) as usize, 0);
 
@@ -534,6 +536,7 @@ unsafe fn create_controls(hwnd: HWND) {
     let sh = crate::voice::shared();
     SendMessageW(c[14], BM_SETCHECK, sh.clarity.load(Ordering::Relaxed) as usize, 0);
     SendMessageW(c[15], BM_SETCHECK, sh.auto_gain.load(Ordering::Relaxed) as usize, 0);
+    SendMessageW(c[27], BM_SETCHECK, sh.ai_ns.load(Ordering::Relaxed) as usize, 0);
 
     with_ui(|u| {
         u.hwnd = hwnd;
@@ -939,6 +942,16 @@ unsafe fn on_command(id: i32, code: u32) {
         }
         (ID_CHAT, BN_CLICKED) => crate::ui_chat::open(None),
         (ID_OVMOVE, BN_CLICKED) => toggle_overlay_move(),
+        (ID_AINS, BN_CLICKED) => {
+            let on = SendMessageW(c[27], BM_GETCHECK, 0, 0) == 1;
+            crate::voice::shared().ai_ns.store(on, Ordering::Relaxed);
+            store::save_settings();
+            state::set_status(if on {
+                "AI noise removal: starting (first time downloads 8 MB)"
+            } else {
+                "AI noise removal off (memory freed)"
+            });
+        }
         (ID_PRESENCE, CBN_SELCHANGE) => {
             let i = SendMessageW(c[26], CB_GETCURSEL, 0, 0).clamp(0, 3) as usize;
             let (key, label) = state::STATUSES[i];
@@ -1249,7 +1262,7 @@ unsafe fn refresh() {
 }
 
 /// Update button text; restarts into the new exe once it's downloaded.
-unsafe fn update_button(c: &[HWND; 27]) {
+unsafe fn update_button(c: &[HWND; 28]) {
     use crate::update::Update;
     let st = crate::update::status();
     let label = match &st {
@@ -1276,7 +1289,7 @@ unsafe fn restart_into(exe: &std::path::Path) {
     }
 }
 
-unsafe fn update_devices(c: &[HWND; 27]) {
+unsafe fn update_devices(c: &[HWND; 28]) {
     let (ins, outs, mic, spk) = {
         let s = state();
         (s.input_devices.clone(), s.output_devices.clone(), s.mic_device.clone(), s.spk_device.clone())
