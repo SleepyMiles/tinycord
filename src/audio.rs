@@ -38,6 +38,8 @@ pub struct Shared {
     pub out: Mutex<VecDeque<f32>>,
     /// Audio of the Go Live stream being watched (mixed with voice).
     pub stream_out: Mutex<VecDeque<f32>>,
+    /// Little UI sounds (someone joined / left), 48 kHz mono.
+    pub sfx_out: Mutex<VecDeque<f32>>,
     /// Mic level of the last chunk, in dBFS * -1 (so 40 = -40 dBFS), as bits of f32.
     pub mic_level: AtomicU32,
     /// Milliseconds since `epoch` when voice was last heard on the mic.
@@ -67,6 +69,9 @@ pub struct Shared {
     pub clarity: AtomicBool,
     /// When the raw mic last hit full scale (ms since epoch), 0 = never.
     pub last_clip_ms: AtomicU64,
+    /// The mic is already cleaned by another app (Krisp's virtual mic):
+    /// skip our noise removal and clarity shelf so it isn't processed twice.
+    pub external_ns: AtomicBool,
 }
 
 impl Shared {
@@ -75,6 +80,7 @@ impl Shared {
             mic: Mutex::new(VecDeque::with_capacity(MIC_MAX * 2)),
             out: Mutex::new(VecDeque::with_capacity(OUT_MAX * 2)),
             stream_out: Mutex::new(VecDeque::new()),
+            sfx_out: Mutex::new(VecDeque::new()),
             mic_level: AtomicU32::new(0f32.to_bits()),
             last_voice_ms: AtomicU64::new(0),
             epoch: Instant::now(),
@@ -89,6 +95,7 @@ impl Shared {
             ns_strength: AtomicU32::new(0.8f32.to_bits()),
             clarity: AtomicBool::new(false),
             last_clip_ms: AtomicU64::new(0),
+            external_ns: AtomicBool::new(false),
         })
     }
 
@@ -113,12 +120,47 @@ impl Shared {
         trim_with_crossfade(&mut o, OUT_MAX, OUT_TARGET);
     }
 
+    /// Play the "someone joined" (rising) or "someone left" (falling) chime.
+    pub fn chime(&self, join: bool) {
+        let mut q = self.sfx_out.lock();
+        if q.len() > RATE / 2 {
+            return; // a burst of joins: don't pile them up
+        }
+        q.extend(chime(join));
+    }
+
     /// Queue decoded stream audio (48 kHz mono i16).
     pub fn push_stream_out(&self, pcm: &[i16]) {
         let mut o = self.stream_out.lock();
         o.extend(pcm.iter().map(|s| *s as f32 / 32768.0));
         trim_with_crossfade(&mut o, OUT_MAX, OUT_TARGET);
     }
+}
+
+/// Two soft bell-like notes, ~0.3 s: E5 then A5 when someone joins, the
+/// other way round when they leave. Made here, not copied from anywhere.
+pub fn chime(join: bool) -> Vec<f32> {
+    let (a, b) = if join { (659.25, 880.0) } else { (880.0, 659.25) };
+    let note = |f: f32, len: usize| -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                // 4 ms fade-in (no click), then a bell-like decay.
+                let env = (t / 0.004).min(1.0) * (-t * 14.0).exp();
+                let w = 2.0 * std::f32::consts::PI * f * t;
+                env * (w.sin() + 0.25 * (2.0 * w).sin() + 0.08 * (3.0 * w).sin())
+            })
+            .collect()
+    };
+    let gap = RATE * 110 / 1000;
+    let mut out = note(a, RATE * 300 / 1000);
+    let second = note(b, RATE * 300 / 1000);
+    out.resize(gap + second.len(), 0.0);
+    for (o, s) in out[gap..].iter_mut().zip(second) {
+        *o += s;
+    }
+    let peak = out.iter().fold(0f32, |m, x| m.max(x.abs()));
+    out.iter().map(|x| x / peak * 0.16).collect()
 }
 
 /// If `q` holds more than `max`, cut it down to `target`, blending 2 ms of the
@@ -409,7 +451,8 @@ impl MicProcessor {
         const MAX_GAIN: f32 = 31.6;
 
         self.pending.extend_from_slice(input);
-        let ns_on = shared.noise_suppression.load(Ordering::Relaxed);
+        let external = shared.external_ns.load(Ordering::Relaxed);
+        let ns_on = shared.noise_suppression.load(Ordering::Relaxed) && !external;
         let agc_on = shared.auto_gain.load(Ordering::Relaxed);
         let threshold = f32::from_bits(shared.vad_db.load(Ordering::Relaxed));
         let volume = f32::from_bits(shared.input_volume.load(Ordering::Relaxed)).clamp(0.0, 2.0);
@@ -437,7 +480,7 @@ impl MicProcessor {
                 1.0
             };
             self.prev_in.copy_from_slice(&self.frame_in);
-            let clarity = shared.clarity.load(Ordering::Relaxed);
+            let clarity = shared.clarity.load(Ordering::Relaxed) && !external;
 
             let mut sum = 0f32;
             for s in self.frame_out.iter_mut() {
@@ -582,6 +625,8 @@ impl EarGuard {
 struct Playout {
     /// true = play the stream queue, false = voice.
     stream: bool,
+    /// Play the UI sound queue (joins / leaves) instead.
+    sfx: bool,
     rs: Converter,
     conv: VecDeque<f32>,
     tmp: Vec<f32>,
@@ -595,6 +640,7 @@ impl Playout {
     fn new(device_rate: u32) -> Self {
         Self {
             stream: false,
+            sfx: false,
             rs: Converter::new(RATE as u32, device_rate),
             conv: VecDeque::new(),
             tmp: Vec::new(),
@@ -607,7 +653,13 @@ impl Playout {
 
     fn fill(&mut self, out: &mut [f32], ch: usize, shared: &Shared, deaf: bool) {
         let frames = out.len() / ch;
-        let queue = if self.stream { &shared.stream_out } else { &shared.out };
+        let queue = if self.sfx {
+            &shared.sfx_out
+        } else if self.stream {
+            &shared.stream_out
+        } else {
+            &shared.out
+        };
         let backlog = queue.lock().len();
         if !self.playing && backlog >= OUT_PREBUF {
             self.playing = true;
@@ -795,6 +847,11 @@ impl Downmix {
 fn build_input(dev: &cpal::Device, shared: Arc<Shared>) -> Option<cpal::Stream> {
     let sup = dev.default_input_config().ok()?;
     tracing::info!("mic: {:?} {:?}", dev.description().ok(), sup);
+    let krisp = dev.description().map(|d| d.name().to_lowercase().contains("krisp")).unwrap_or(false);
+    shared.external_ns.store(krisp, Ordering::Relaxed);
+    if krisp {
+        tracing::info!("mic is Krisp's: our noise removal and clarity boost are skipped");
+    }
     let fmt = sup.sample_format();
     let cfg = sup.config();
     let ch = cfg.channels.max(1) as usize;
@@ -854,6 +911,8 @@ fn build_output(
     let mut playout = Playout::new(cfg.sample_rate);
     let mut stream_playout = Playout::new(cfg.sample_rate);
     stream_playout.stream = true;
+    let mut sfx_playout = Playout::new(cfg.sample_rate);
+    sfx_playout.sfx = true;
     let mut extra: Vec<f32> = Vec::new();
     // Last line of ear protection on everything we play (voice + stream).
     // Normal voice and game sound stay well under this.
@@ -869,6 +928,14 @@ fn build_output(
             let vol = f32::from_bits(crate::video::STREAM_VOLUME.load(Ordering::Relaxed));
             for (o, e) in out.iter_mut().zip(extra.iter()) {
                 *o += *e * vol;
+            }
+        }
+        // Join / leave chimes.
+        if sfx_playout.playing || sfx_playout.last.abs() > 1e-4 || !shared.sfx_out.lock().is_empty() {
+            extra.resize(out.len(), 0.0);
+            sfx_playout.fill(&mut extra, ch, &shared, deaf);
+            for (o, e) in out.iter_mut().zip(extra.iter()) {
+                *o += *e;
             }
         }
         guard.process(out, (out.len() / ch) as f32 / rate);
@@ -1209,6 +1276,21 @@ mod tests {
         let (rumble, voice) = (gain_at(25.0), gain_at(300.0));
         println!("high-pass: 25 Hz kept {:.0}%, 300 Hz kept {:.0}%", rumble * 100.0, voice * 100.0);
         assert!(rumble < 0.15 && voice > 0.95);
+    }
+
+    /// Join / leave chimes: short, gentle, no click at the start, and the
+    /// two go opposite ways.
+    #[test]
+    fn chimes() {
+        for join in [true, false] {
+            let c = chime(join);
+            assert!(c.len() > RATE / 4 && c.len() < RATE / 2, "{} samples", c.len());
+            let peak = c.iter().fold(0f32, |m, x| m.max(x.abs()));
+            assert!((0.15..=0.17).contains(&peak), "peak {peak}");
+            assert!(c[0].abs() < 0.01 && c[1].abs() < 0.01, "starts silent (no click)");
+            assert!(c[c.len() - 1].abs() < 0.01, "ends quietly");
+        }
+        assert_ne!(chime(true), chime(false));
     }
 
     #[test]

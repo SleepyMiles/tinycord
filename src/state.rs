@@ -87,6 +87,8 @@ pub struct Chat {
 pub struct Ping {
     pub guild: u64,
     pub channel: u64,
+    /// Who sent it (for their picture on the overlay card).
+    pub author: u64,
     pub title: String,
     pub text: String,
 }
@@ -173,6 +175,8 @@ pub struct State {
     pub live_cfg: LiveCfg,
     /// Nitro: 0 none, 1 Classic, 2 Nitro, 3 Basic.
     pub premium: u8,
+    /// Our chosen Discord status (see `STATUSES`).
+    pub presence: &'static str,
     pub voice_ready: bool,
     pub speaking: HashSet<u64>,
     pub self_talking: bool,
@@ -277,6 +281,7 @@ fn cell() -> &'static Mutex<State> {
             ptt_key: 0,
             capturing_key: false,
             overlay: 2,
+            presence: "online",
             overlay_xy: None,
             overlay_clear: 45,
             keep_on_top: false,
@@ -295,6 +300,8 @@ fn cell() -> &'static Mutex<State> {
 #[derive(Debug)]
 pub enum Cmd {
     Login(String),
+    /// Our Discord status: "online", "idle", "dnd" or "invisible".
+    SetStatus(&'static str),
     ViewGuild(u64),
     Join(u64, u64),
     Leave,
@@ -313,6 +320,10 @@ pub enum Cmd {
     ChatClose,
     ChatSend(u64, String),
 }
+
+/// Discord statuses we can pick: (gateway value, label).
+pub const STATUSES: [(&str, &str); 4] =
+    [("online", "Online"), ("idle", "Idle"), ("dnd", "DND"), ("invisible", "Invisible")];
 
 /// Highest overlay position number (see `State::overlay`).
 pub const OVERLAY_MAX: u8 = 6;

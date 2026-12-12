@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod audio;
+mod avatar;
 mod capture;
 mod chat;
 mod convert;
@@ -92,6 +93,7 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("tokio");
+            avatar::set_runtime(rt.handle().clone());
             rt.block_on(gateway::run(rx));
         })
         .expect("net thread");

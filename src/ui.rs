@@ -45,6 +45,7 @@ const ID_CHAT: i32 = 122;
 const ID_UPDATE: i32 = 123;
 const ID_OVCLEAR: i32 = 124;
 const ID_OVMOVE: i32 = 125;
+const ID_PRESENCE: i32 = 126;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_TOPMOST: usize = 2;
@@ -82,7 +83,7 @@ struct Row {
 struct Ui {
     hwnd: HWND,
     overlay: HWND,
-    c: [HWND; 26],
+    c: [HWND; 27],
     font: HFONT,
     bold: HFONT,
     ofont: HFONT,
@@ -144,6 +145,34 @@ pub(crate) fn main_info() -> Option<(HWND, HFONT, i32)> {
 /// The overlay is being dragged into place (Move button). An atomic, so
 /// the overlay's hit-testing never has to borrow the UI state.
 static OV_MOVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// A ping shown as a card on the overlay (cleared by OVERLAY_NOTE_TIMER).
+    static NOTE: RefCell<Option<state::Ping>> = const { RefCell::new(None) };
+}
+
+/// How long a ping card stays on the overlay.
+const OVERLAY_NOTE_MS: u32 = 6000;
+const OVERLAY_NOTE_TIMER: usize = 7;
+
+/// Show a ping on the overlay for a few seconds (UI thread).
+pub fn show_ping(p: &state::Ping) {
+    if state().overlay == 0 {
+        return;
+    }
+    NOTE.with(|n| *n.borrow_mut() = Some(p.clone()));
+    let _ = crate::avatar::get(p.author); // start fetching their picture
+    let ov = with_ui(|u| {
+        u.overlay_lines.clear();
+        u.overlay
+    });
+    unsafe {
+        update_overlay();
+        if let Some(ov) = ov {
+            SetTimer(ov, OVERLAY_NOTE_TIMER, OVERLAY_NOTE_MS, None);
+        }
+    }
+}
 
 fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     UI.with(|u| u.borrow_mut().as_mut().map(f))
@@ -309,7 +338,7 @@ pub fn run() {
             *u.borrow_mut() = Some(Ui {
                 hwnd: null_mut(),
                 overlay: null_mut(),
-                c: [null_mut(); 26],
+                c: [null_mut(); 27],
                 font: make_font(dpi, 9, FW_NORMAL as i32),
                 bold: make_font(dpi, 9, FW_BOLD as i32),
                 ofont: make_font_q(dpi, 11, FW_SEMIBOLD as i32, ANTIALIASED_QUALITY as u32),
@@ -440,11 +469,13 @@ unsafe fn create_controls(hwnd: HWND) {
     let cbo = |x, y, w, id| {
         child(hwnd, "COMBOBOX", "", ts | WS_VSCROLL | CBS_DROPDOWNLIST as u32, x, y, w, 300, id, dpi, font)
     };
-    let mut c = [null_mut(); 26];
+    let mut c = [null_mut(); 27];
     c[0] = child(hwnd, "STATIC", "Starting...", SS_LEFT as u32 | SS_ENDELLIPSIS as u32, 6, 6, 268, 18, ID_STATUS, dpi, font);
     c[1] = child(hwnd, "EDIT", "", ts | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32, 6, 28, 190, 24, ID_TOKEN, dpi, font);
     c[2] = b("Log in", BS_PUSHBUTTON, 202, 28, 72, 24, ID_LOGIN);
-    c[3] = cbo(6, 28, 190, ID_GUILD);
+    c[3] = cbo(6, 28, 120, ID_GUILD);
+    // Our Discord status (Online / Idle / DND / Invisible).
+    c[26] = cbo(130, 28, 66, ID_PRESENCE);
     c[21] = b("Log out", BS_PUSHBUTTON, 202, 28, 72, 24, ID_LOGOUT);
     c[4] = child(
         hwnd,
@@ -484,6 +515,8 @@ unsafe fn create_controls(hwnd: HWND) {
 
     combo_add(c[8], &["Voice activation", "Push-to-talk", "Open mic"]);
     combo_add(c[11], &OVERLAY_NAMES);
+    combo_add(c[26], &state::STATUSES.map(|(_, label)| label));
+    SendMessageW(c[26], CB_SETDROPPEDWIDTH, sc(dpi, 90) as usize, 0);
 
     let s = state();
     let mode_idx = match s.mode {
@@ -493,6 +526,8 @@ unsafe fn create_controls(hwnd: HWND) {
     };
     SendMessageW(c[8], CB_SETCURSEL, mode_idx, 0);
     SendMessageW(c[11], CB_SETCURSEL, s.overlay as usize, 0);
+    let presence = state::STATUSES.iter().position(|(k, _)| *k == s.presence).unwrap_or(0);
+    SendMessageW(c[26], CB_SETCURSEL, presence, 0);
     SendMessageW(c[12], BM_SETCHECK, s.overlay_speakers_only as usize, 0);
     SendMessageW(c[13], BM_SETCHECK, s.keep_on_top as usize, 0);
     drop(s);
@@ -904,6 +939,14 @@ unsafe fn on_command(id: i32, code: u32) {
         }
         (ID_CHAT, BN_CLICKED) => crate::ui_chat::open(None),
         (ID_OVMOVE, BN_CLICKED) => toggle_overlay_move(),
+        (ID_PRESENCE, CBN_SELCHANGE) => {
+            let i = SendMessageW(c[26], CB_GETCURSEL, 0, 0).clamp(0, 3) as usize;
+            let (key, label) = state::STATUSES[i];
+            state().presence = key;
+            store::save_settings();
+            state::send(Cmd::SetStatus(key));
+            state::set_status(format!("Status: {label}"));
+        }
         (ID_UPDATE, BN_CLICKED) => {
             use crate::update::{self, Update};
             match update::status() {
@@ -1141,6 +1184,7 @@ unsafe fn refresh() {
         ShowWindow(c[1], a);
         ShowWindow(c[2], a);
         ShowWindow(c[3], b);
+        ShowWindow(c[26], b);
         ShowWindow(c[21], b);
         with_ui(|u| u.logged_in_shown = Some(logged_in));
     }
@@ -1205,7 +1249,7 @@ unsafe fn refresh() {
 }
 
 /// Update button text; restarts into the new exe once it's downloaded.
-unsafe fn update_button(c: &[HWND; 26]) {
+unsafe fn update_button(c: &[HWND; 27]) {
     use crate::update::Update;
     let st = crate::update::status();
     let label = match &st {
@@ -1232,7 +1276,7 @@ unsafe fn restart_into(exe: &std::path::Path) {
     }
 }
 
-unsafe fn update_devices(c: &[HWND; 26]) {
+unsafe fn update_devices(c: &[HWND; 27]) {
     let (ins, outs, mic, spk) = {
         let s = state();
         (s.input_devices.clone(), s.output_devices.clone(), s.mic_device.clone(), s.spk_device.clone())
@@ -1299,14 +1343,31 @@ unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
         RowKind::Member => {
             let d = sc(dpi, 8);
             let x = rc.left + sc(dpi, 18);
-            let y = (rc.top + rc.bottom - d) / 2;
-            let dot = CreateSolidBrush(if row.talking { rgb(35, 190, 85) } else { rgb(200, 200, 200) });
-            let old_b = SelectObject(hdc, dot as _);
-            let old_p = SelectObject(hdc, GetStockObject(NULL_PEN));
-            Ellipse(hdc, x, y, x + d + 1, y + d + 1);
-            SelectObject(hdc, old_b);
-            SelectObject(hdc, old_p);
-            DeleteObject(dot as _);
+            {
+                // Profile picture (green ring when talking), or a dot until
+                // it has arrived.
+                let (cw, ch) = (sc(dpi, 20), rc.bottom - rc.top);
+                let bg = if selected { paint::Rgb(204, 228, 247) } else { paint::Rgb(255, 255, 255) };
+                let mut cv = paint::Canvas::new(cw, ch);
+                cv.fill(bg);
+                let (cx, cy) = (cw as f32 / 2.0, ch as f32 / 2.0);
+                let green = paint::Rgb(35, 190, 85);
+                match crate::avatar::get(row.id) {
+                    Some(pic) => {
+                        let r = sc(dpi, 8) as f32;
+                        if row.talking {
+                            cv.circle(cx, cy, r + sc(dpi, 2) as f32, green, 1.0);
+                            cv.circle(cx, cy, r + 0.5, bg, 1.0);
+                        }
+                        cv.image_circle(&pic, cx, cy, r);
+                    }
+                    None => {
+                        let c = if row.talking { green } else { paint::Rgb(200, 200, 200) };
+                        cv.circle(cx, cy, d as f32 / 2.0, c, 1.0);
+                    }
+                }
+                cv.blit(hdc, x + d / 2 - cw / 2, rc.top);
+            }
             SelectObject(hdc, if row.talking { bold } else { font } as _);
             SetTextColor(
                 hdc,
@@ -1318,7 +1379,7 @@ unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
                     rgb(30, 30, 30)
                 },
             );
-            rc.left = x + d + sc(dpi, 6);
+            rc.left = x + d + sc(dpi, 8);
             // Everything on the row is centred on its middle line: badges
             // exactly, names by their capital letters.
             let cy = (rc.top + rc.bottom) as f32 / 2.0;
@@ -2043,6 +2104,10 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 /// One overlay line: a person in our voice channel.
 #[derive(Clone, PartialEq)]
 struct OvLine {
+    /// Who (for the profile picture); 0 = none.
+    uid: u64,
+    /// Their picture has arrived (so it shows up the moment it does).
+    pic: bool,
     text: String,
     talking: bool,
     dim: bool,
@@ -2059,6 +2124,8 @@ fn overlay_lines(moving: bool) -> Vec<OvLine> {
     // While being moved there's always something to grab.
     let sample = || {
         vec![OvLine {
+            uid: 0,
+            pic: false,
             text: "Drag me, then press Done".into(),
             talking: false,
             dim: false,
@@ -2080,6 +2147,8 @@ fn overlay_lines(moving: bool) -> Vec<OvLine> {
         .map(|(uid, name, vs)| {
             let me_live = uid == s.me && s.live.is_some();
             OvLine {
+                uid,
+                pic: crate::avatar::get(uid).is_some(),
                 text: name,
                 talking: s.is_speaking(uid),
                 dim: vs.mute || vs.deaf,
@@ -2147,16 +2216,18 @@ fn viewer_badge(c: &mut paint::Canvas, x: i32, cy: f32, h: i32) {
 #[allow(clippy::too_many_arguments)]
 unsafe fn render_overlay(
     lines: &[OvLine],
+    note: Option<&state::Ping>,
     dpi: i32,
     font: HFONT,
     badge_font: HFONT,
+    small_font: HFONT,
     right: bool,
     bg: f32,
     moving: bool,
 ) -> paint::Canvas {
     let h = sc(dpi, 24);
     let gap = sc(dpi, 4);
-    let (pad_l, pad_r, sp) = (sc(dpi, 9), sc(dpi, 10), sc(dpi, 7));
+    let (pad_r, sp) = (sc(dpi, 10), sc(dpi, 7));
     let dot = sc(dpi, 8);
     let bh = sc(dpi, 15);
     let max_name = sc(dpi, 220);
@@ -2167,7 +2238,7 @@ unsafe fn render_overlay(
         .iter()
         .map(|l| {
             let name_w = paint::text_width(font, &l.text).min(max_name);
-            let mut w = pad_l + dot + sp + name_w;
+            let mut w = h + sc(dpi, 3) + name_w;
             if l.viewer {
                 w += sp + viewer_badge_w(bh);
             }
@@ -2180,20 +2251,57 @@ unsafe fn render_overlay(
             (name_w, w + pad_r)
         })
         .collect();
-    let width = layout.iter().map(|x| x.1).max().unwrap_or(1);
+    // A ping card above the pills: picture, who/where, the message.
+    let (card_w, card_h, card_gap) = (sc(dpi, 300), sc(dpi, 52), sc(dpi, 6));
+    let card_space = if note.is_some() { card_h + if lines.is_empty() { 0 } else { card_gap } } else { 0 };
+    let width = layout.iter().map(|x| x.1).max().unwrap_or(0).max(if note.is_some() { card_w } else { 1 });
     let n = lines.len() as i32;
     let pad = if moving { sc(dpi, 8) } else { 0 };
-    let mut c = paint::Canvas::new(width + 2 * pad, n * h + (n - 1).max(0) * gap + 2 * pad);
+    let mut c = paint::Canvas::new(width + 2 * pad, card_space + n * h + (n - 1).max(0) * gap + 2 * pad);
     if moving {
         c.round_rect(0.0, 0.0, c.w as f32, c.h as f32, sc(dpi, 12) as f32, VIEWER_CYAN, 0.45);
     }
+    if let Some(p) = note {
+        let x0 = pad + if right { width - card_w } else { 0 };
+        let (x0f, y0f) = (x0 as f32, pad as f32);
+        // A little more solid than the pills: it's text to read.
+        c.round_rect(x0f, y0f, x0f + card_w as f32, y0f + card_h as f32, sc(dpi, 12) as f32, paint::Rgb(18, 19, 22), bg.max(0.82));
+        let r = sc(dpi, 15) as f32;
+        let (ax, ay) = (x0f + sc(dpi, 12) as f32 + r, y0f + card_h as f32 / 2.0);
+        match crate::avatar::get(p.author) {
+            Some(pic) => c.image_circle(&pic, ax, ay, r),
+            None => c.circle(ax, ay, r, paint::Rgb(88, 101, 242), 1.0),
+        }
+        let tx = (ax + r) as i32 + sc(dpi, 10);
+        let max_w = x0 + card_w - sc(dpi, 10) - tx;
+        let sm = paint::metrics(small_font);
+        c.text(font, &p.title, tx, paint::baseline_for(fm, y0f + card_h as f32 * 0.34), max_w, paint::Rgb(240, 240, 244), 1.0);
+        let body = if p.text.is_empty() { "(no text)" } else { &p.text };
+        c.text(small_font, body, tx, paint::baseline_for(sm, y0f + card_h as f32 * 0.7), max_w, paint::Rgb(190, 190, 198), 1.0);
+    }
     for (i, (l, (name_w, pill_w))) in lines.iter().zip(layout).enumerate() {
-        let y0 = pad + i as i32 * (h + gap);
+        let y0 = pad + card_space + i as i32 * (h + gap);
         let x0 = pad + if right { width - pill_w } else { 0 };
         c.round_rect(x0 as f32, y0 as f32, (x0 + pill_w) as f32, (y0 + h) as f32, h as f32 / 2.0, paint::Rgb(18, 19, 22), bg);
         let cy = y0 as f32 + h as f32 / 2.0;
-        let dot_c = if l.talking { paint::Rgb(60, 235, 110) } else { paint::Rgb(112, 112, 120) };
-        c.circle((x0 + pad_l) as f32 + dot as f32 / 2.0, cy, dot as f32 / 2.0, dot_c, 1.0);
+        // Profile picture in the pill's round end (green ring when
+        // talking, like Discord); a dot until the picture has arrived.
+        let green = paint::Rgb(60, 235, 110);
+        let ax = x0 as f32 + h as f32 / 2.0;
+        let ar = h as f32 / 2.0 - sc(dpi, 3) as f32;
+        match crate::avatar::get(l.uid) {
+            Some(pic) => {
+                if l.talking {
+                    c.circle(ax, cy, ar + sc(dpi, 2) as f32, green, 1.0);
+                    c.circle(ax, cy, ar + 0.5, paint::Rgb(18, 19, 22), 1.0);
+                }
+                c.image_circle(&pic, ax, cy, ar);
+            }
+            None => {
+                let dot_c = if l.talking { green } else { paint::Rgb(112, 112, 120) };
+                c.circle(ax, cy, dot as f32 / 2.0, dot_c, 1.0);
+            }
+        }
         let name_c = if l.talking {
             paint::Rgb(110, 255, 150)
         } else if l.dim {
@@ -2201,7 +2309,7 @@ unsafe fn render_overlay(
         } else {
             paint::Rgb(235, 235, 240)
         };
-        let mut x = x0 + pad_l + dot + sp;
+        let mut x = x0 + h + sc(dpi, 3);
         c.text(font, &l.text, x, paint::baseline_for(fm, cy), name_w, name_c, 1.0);
         x += name_w;
         if l.viewer {
@@ -2224,17 +2332,19 @@ unsafe fn render_overlay(
 
 unsafe fn update_overlay() {
     let moving = OV_MOVING.load(Ordering::Relaxed);
-    let Some((ov, old, ofont, tagfont, dpi)) =
-        with_ui(|u| (u.overlay, u.overlay_lines.clone(), u.ofont, u.tagfont, u.dpi))
+    let Some((ov, old, ofont, tagfont, vfont, dpi)) =
+        with_ui(|u| (u.overlay, u.overlay_lines.clone(), u.ofont, u.tagfont, u.vfont, u.dpi))
     else {
         return;
     };
     let lines = overlay_lines(moving);
-    if lines == old {
+    let note = NOTE.with(|n| n.borrow().clone()).filter(|_| state().overlay != 0);
+    // (A card appearing / going clears `overlay_lines`, so this redraws.)
+    if lines == old && !old.is_empty() {
         return;
     }
     with_ui(|u| u.overlay_lines = lines.clone());
-    if lines.is_empty() {
+    if lines.is_empty() && note.is_none() {
         ShowWindow(ov, SW_HIDE);
         return;
     }
@@ -2252,7 +2362,8 @@ unsafe fn update_overlay() {
         (None, 6) => xy.is_some_and(|(x, _)| x > sw / 2),
         (None, c) => matches!(c, 2 | 4),
     };
-    let canvas = render_overlay(&lines, dpi, ofont, tagfont, right, 1.0 - clear as f32 / 100.0, moving);
+    let canvas =
+        render_overlay(&lines, note.as_ref(), dpi, ofont, tagfont, vfont, right, 1.0 - clear as f32 / 100.0, moving);
     let (width, height) = (canvas.w, canvas.h);
     let m = sc(dpi, 12);
     let (x, y) = match (here, corner, xy) {
@@ -2321,6 +2432,13 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         // Being moved: the whole overlay is a drag handle.
         WM_NCHITTEST if OV_MOVING.load(Ordering::Relaxed) => HTCAPTION as isize,
+        WM_TIMER if wp == OVERLAY_NOTE_TIMER => {
+            KillTimer(hwnd, OVERLAY_NOTE_TIMER);
+            NOTE.with(|n| *n.borrow_mut() = None);
+            with_ui(|u| u.overlay_lines.clear());
+            update_overlay();
+            0
+        }
         WM_NCHITTEST => HTTRANSPARENT as isize,
         WM_EXITSIZEMOVE => {
             save_overlay_spot(hwnd);
@@ -2371,6 +2489,8 @@ mod overlay_preview {
             let font = make_font_q(dpi, 11, FW_SEMIBOLD as i32, ANTIALIASED_QUALITY as u32);
             let tag = make_font_q(dpi, 7, FW_BOLD as i32, ANTIALIASED_QUALITY as u32);
             let line = |t: &str, talking, dim, live, viewer, extra: &str| OvLine {
+                uid: 0,
+                pic: false,
                 text: t.into(),
                 talking,
                 dim,
@@ -2383,8 +2503,18 @@ mod overlay_preview {
                 line("FREDDYTINO", true, false, true, true, ""),
                 line("มหาหมาเห่า", false, true, false, true, ""),
             ];
-            let c = render_overlay(&lines, dpi, font, tag, false, 0.55, false);
-            let moved = render_overlay(&lines, dpi, font, tag, false, 0.55, true);
+            let small = make_font_q(dpi, 9, FW_SEMIBOLD as i32, ANTIALIASED_QUALITY as u32);
+            let c = render_overlay(&lines, None, dpi, font, tag, small, false, 0.55, false);
+            let moved = render_overlay(&lines, None, dpi, font, tag, small, false, 0.55, true);
+            let ping = state::Ping {
+                guild: 0,
+                channel: 0,
+                author: 0,
+                title: "FREDDYTINO".into(),
+                text: "yo you coming? we're starting the next match in 2 min".into(),
+            };
+            let with_note = render_overlay(&lines, Some(&ping), dpi, font, tag, small, false, 0.55, false);
+            assert!(with_note.h > c.h && with_note.w >= sc(dpi, 300), "ping card on top");
             assert!(moved.w > c.w && moved.px[(2 * moved.w + moved.w / 2) as usize][3] > 0, "highlight while moving");
             assert!(c.w > 100 && c.h > 3 * sc(dpi, 24));
             // Between two pills (the gap) everything is see-through.
@@ -2394,6 +2524,7 @@ mod overlay_preview {
             assert_eq!(c.px[(sc(dpi, 24) * 2 + sc(dpi, 8) + 12) as usize * c.w as usize + (c.w - 2) as usize][3], 0);
 
             let Ok(dir) = std::env::var("TINYCORD_PREVIEW") else { return };
+            let c = with_note;
             // Composite over a stripy, colourful "game".
             let (w, h) = (c.w + 40, c.h + 40);
             let mut out = vec![[0u8; 3]; (w * h) as usize];

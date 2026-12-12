@@ -1,6 +1,6 @@
 [package]
 name = "tinycord"
-version = "0.4.14"
+version = "0.4.15"
 edition = "2021"
 
 [lints.rust]
@@ -30,6 +30,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 nnnoiseless = { version = "0.5.2", default-features = false }
 rubato = "0.16"
 openh264 = "0.9.9"
+# Profile pictures (Discord sends them as small PNGs).
+png = "0.17"
 
 # Screen capture (DXGI Desktop Duplication) and system-sound capture.
 [target.'cfg(windows)'.dependencies]

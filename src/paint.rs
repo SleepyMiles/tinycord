@@ -106,6 +106,51 @@ impl Canvas {
         });
     }
 
+    /// A picture (straight RGBA) scaled into a soft-edged circle of radius
+    /// `r` centred at (cx, cy).
+    pub fn image_circle(&mut self, pic: &crate::avatar::Pic, cx: f32, cy: f32, r: f32) {
+        if pic.w == 0 || pic.h == 0 || r <= 0.0 {
+            return;
+        }
+        let (pw, ph) = (pic.w as f32, pic.h as f32);
+        let sample = |u: f32, v: f32| -> [f32; 4] {
+            let (u, v) = (u.clamp(0.0, pw - 1.0), v.clamp(0.0, ph - 1.0));
+            let (x0, y0) = (u.floor() as usize, v.floor() as usize);
+            let (x1, y1) = ((x0 + 1).min(pic.w - 1), (y0 + 1).min(pic.h - 1));
+            let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+            let mut acc = [0f32; 4];
+            for (x, y, wt) in [(x0, y0, (1.0 - fx) * (1.0 - fy)), (x1, y0, fx * (1.0 - fy)), (x0, y1, (1.0 - fx) * fy), (x1, y1, fx * fy)] {
+                let p = &pic.rgba[(y * pic.w + x) * 4..][..4];
+                let a = p[3] as f32 / 255.0 * wt;
+                acc[0] += p[0] as f32 * a;
+                acc[1] += p[1] as f32 * a;
+                acc[2] += p[2] as f32 * a;
+                acc[3] += a;
+            }
+            acc
+        };
+        let (ya, yb) = (((cy - r).floor() as i32).max(0), ((cy + r).ceil() as i32).min(self.h));
+        let (xa, xb) = (((cx - r).floor() as i32).max(0), ((cx + r).ceil() as i32).min(self.w));
+        for y in ya..yb {
+            for x in xa..xb {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let u = (px - (cx - r)) / (2.0 * r) * pw - 0.5;
+                let v = (py - (cy - r)) / (2.0 * r) * ph - 0.5;
+                let c = sample(u, v);
+                if c[3] <= 0.0 {
+                    continue;
+                }
+                let col = Rgb((c[0] / c[3]) as u8, (c[1] / c[3]) as u8, (c[2] / c[3]) as u8);
+                self.blend(x, y, col, c[3] * cov);
+            }
+        }
+    }
+
     /// Draw `s` in `font` with its baseline at `baseline`, starting at `x`,
     /// cut off with "..." past `max_w`. Returns the width drawn.
     pub unsafe fn text(&mut self, font: HFONT, s: &str, x: i32, baseline: i32, max_w: i32, c: Rgb, alpha: f32) -> i32 {

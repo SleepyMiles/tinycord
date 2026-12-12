@@ -466,6 +466,8 @@ unsafe fn notify_pings() {
         fill_servers(); // show where the new ping is
     }
     let Some(p) = last else { return };
+    // Also on the overlay, so it shows over a game (like Discord's).
+    crate::ui::show_ping(&p);
     let Some(mut nid) = tray_data() else { return };
     if !TRAY.get() {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;

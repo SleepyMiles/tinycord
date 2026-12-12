@@ -253,7 +253,11 @@ fn make_ping(d: &Value, s: &state::State, rendered: Option<&Msg>) -> Ping {
     if text.chars().count() > 200 {
         text = text.chars().take(197).collect::<String>() + "...";
     }
-    Ping { guild, channel, title, text }
+    let author_id = id(&d["author"]["id"]);
+    if d["author"].get("avatar").is_some() {
+        crate::avatar::set_hash(author_id, d["author"]["avatar"].as_str());
+    }
+    Ping { guild, channel, author: author_id, title, text }
 }
 
 fn author_name(d: &Value) -> String {

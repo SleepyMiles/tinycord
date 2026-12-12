@@ -177,7 +177,7 @@ async fn session(
             "token": token,
             "capabilities": 0,
             "properties": {"os": "Windows", "browser": "tinycord", "device": "tinycord"},
-            "presence": {"status": "online", "since": 0, "activities": [], "afk": false},
+            "presence": {"status": state().presence, "since": 0, "activities": [], "afk": false},
             "compress": false
         }})
     };
@@ -360,6 +360,9 @@ async fn go_live(cfg: state::LiveCfg, out: &mut Vec<Value>) {
 async fn command(cmd: Cmd, pend: &mut Pending, v: &mut Option<voice::Voice>, out: &mut Vec<Value>) {
     match cmd {
         Cmd::Login(_) => {}
+        Cmd::SetStatus(st) => {
+            out.push(json!({"op": 3, "d": {"status": st, "since": 0, "activities": [], "afk": false}}));
+        }
         Cmd::ViewGuild(g) => {
             state().selected_guild = g;
             store::save_settings();
@@ -422,6 +425,9 @@ fn learn_member(guild: u64, m: &Value) {
     if uid == 0 {
         return;
     }
+    if user.get("avatar").is_some() {
+        crate::avatar::set_hash(uid, user["avatar"].as_str());
+    }
     let mut s = state();
     let name = user["global_name"]
         .as_str()
@@ -433,6 +439,33 @@ fn learn_member(guild: u64, m: &Value) {
     if let Some(nick) = m["nick"].as_str().filter(|n| !n.is_empty()) {
         s.nicks.insert((guild, uid), nick.to_string());
     }
+}
+
+/// A chime when someone comes into or leaves the voice channel we're in
+/// (and when we join or leave ourselves), like Discord.
+fn join_leave_chime(uid: u64, before: Option<(u64, u64)>, after: Option<(u64, u64)>) {
+    if before == after {
+        return; // mute / deafen / stream changes
+    }
+    let (me, here) = {
+        let s = state();
+        (s.me, s.joined)
+    };
+    let joined = if uid == me {
+        // Our own leave isn't played: the speakers close as we leave.
+        if after.is_none() {
+            return;
+        }
+        true
+    } else {
+        let Some(here) = here else { return };
+        match (before == Some(here), after == Some(here)) {
+            (false, true) => true,
+            (true, false) => false,
+            _ => return,
+        }
+    };
+    crate::voice::shared().chime(joined);
 }
 
 fn learn_voice_state(guild: u64, vs: &Value) {
@@ -592,6 +625,7 @@ async fn dispatch(
                 .as_str()
                 .map(|u| format!("{u}/?v=9&encoding=json"));
             let me = id(&d["user"]["id"]);
+            crate::avatar::set_hash(me, d["user"]["avatar"].as_str());
             let me_name = d["user"]["global_name"]
                 .as_str()
                 .or_else(|| d["user"]["username"].as_str())
@@ -639,7 +673,12 @@ async fn dispatch(
                 request_names(g, out);
             }
         }
-        "RESUMED" => state::set_status("Reconnected"),
+        "RESUMED" => {
+            // A resumed session keeps its presence, but say it again in
+            // case it was changed while we were away.
+            out.push(json!({"op": 3, "d": {"status": state().presence, "since": 0, "activities": [], "afk": false}}));
+            state::set_status("Reconnected")
+        }
         "READY_SUPPLEMENTAL" => {
             if let Some(gs) = d["guilds"].as_array() {
                 for g in gs {
@@ -733,8 +772,10 @@ async fn dispatch(
             if d["member"].is_object() {
                 learn_member(gid, &d["member"]);
             }
-            learn_voice_state(gid, d);
             let uid = id(&d["user_id"]);
+            let before = state().voice.get(&uid).map(|v| (v.guild, v.channel));
+            learn_voice_state(gid, d);
+            join_leave_chime(uid, before, Some((gid, id(&d["channel_id"]))).filter(|x| x.1 != 0));
             let me = state().me;
             if uid == me {
                 let ch = id(&d["channel_id"]);
